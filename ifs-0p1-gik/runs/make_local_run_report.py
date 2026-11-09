@@ -143,9 +143,15 @@ def main():
                    f"vs whole messages through the virtual store; **{grab(lines, r'^VERDICT\s+(\w+)')}** |")
         nc6 = grab(lines, r"cgan-ifs-6h-ens/IFS_\d+_\d+Z.nc\s+(\d+ MB)")
         nc7 = grab(lines, r"cgan-ifs-7d-ens/IFS_\d+_\d+Z.nc\s+(\d+ MB)")
+        # step6 prints its sd setting from 2026-11-09; earlier runs were ddof 0, frame grid
+        ddof = grab(lines, r"\(sd ddof (\d), \w+ grid\)", default="0")
+        grid = grab(lines, r"\(sd ddof \d, (\w+) grid\)", default="frame")
+        sdtxt = ("sd on the native grid, then the frame" if grid == "native"
+                 else "members onto the frame, then sd")
+        nm = grab(lines, r"^cycle\s+\d+ \d+z\s+(\d+) members", default="51")
         out.append(f"| step6_sewaa_netcdf.py | {t.get('step6_netcdf', ('—',))[0]} | "
                    f"`cgan-ifs-6h-ens/IFS_{d}_00Z.nc` {nc6}, `cgan-ifs-7d-ens/IFS_{d}_00Z.nc` {nc7} "
-                   f"(51 members, sd ddof 0) |")
+                   f"({nm} members, sd ddof {ddof}, {sdtxt}) |")
         dr = [ln.strip() for ln in lines if ln.startswith("dry run")]
         for p, k in (("jurre-6h", 0), ("mvua-7d", 1)):
             out.append(f"| step7_infer.py {p} `--dry-run` | {t.get('step7_' + p, ('—',))[0]} | "

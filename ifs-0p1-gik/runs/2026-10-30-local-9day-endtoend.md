@@ -89,6 +89,16 @@ just before the generator. The weights were located during the run:
 - **Log buffering.** During this run `run_local.sh` piped each step through
   `grep` without `--line-buffered`, so step4's progress lines reached the log
   only when the step ended. The times are not affected. Fixed after the run.
+- **SEWAA NetCDFs regenerated on 2026-11-09.** The step6 times and the files
+  described below are as run: each member was put on the frame before the sd,
+  with `ddof 0`. Compared with Oxford's operational file (README §11), that sd
+  was 2–11% low. All 19 cycles' NetCDFs, 20261021–1108, were then rewritten
+  from the realized stores already on disk, with the sd taken over the 51
+  members on the native 0.1° grid before the frame average and `ddof 1`
+  (`step6_sewaa_netcdf.py` at `4e3acc4`). The median sd ratio to Oxford is
+  0.999 (6 h) and 1.000 (24 h), and the means are unchanged. This took 42–58 s
+  per cycle (mean 53 s), the same as before, with no new download. The
+  realized stores, steps 1–5 and the times above are unaffected.
 - The per-stage seconds are also in [`2026-10-30-local-9day-timing.tsv`](2026-10-30-local-9day-timing.tsv).
 
 ## 20261021 00z
@@ -100,7 +110,7 @@ Run 2026-10-30T08:28:28Z → 2026-10-30T08:42:44Z, **856 s (14.3 min)**.
 | step1_build_virtual.py | 49 | 742478 refs from 340 .index files on GCS in 26.6s; virtual snapshot `7FPN0R8A85C4TRR6XTTG`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 747 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 28.7 msg/s; fetched 29.39 of 43.53 GB whole-message bytes (saved 32.5%); 21,404 GETs (4 top-ups), 19,545 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `2FT5SS19SJG1CFNGRYW0`, 2.65 GB on disk |
 | step5_check.py `--samples 8` | 19 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 37 | `cgan-ifs-6h-ens/IFS_20261021_00Z.nc` 44 MB, `cgan-ifs-7d-ens/IFS_20261021_00Z.nc` 280 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 37 | `cgan-ifs-6h-ens/IFS_20261021_00Z.nc` 44 MB, `cgan-ifs-7d-ens/IFS_20261021_00Z.nc` 280 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 2 | dry run  OK: 4 windows of finite 1x384x352x56 input in 1s |
 | step7_infer.py mvua-7d `--dry-run` | 2 | dry run  OK: 7 windows of finite 1x384x352x28 input in 2s |
 
@@ -113,7 +123,7 @@ Run 2026-10-30T08:42:44Z → 2026-10-30T08:55:11Z, **747 s (12.4 min)**.
 | step1_build_virtual.py | 48 | 742478 refs from 340 .index files on GCS in 24.3s; virtual snapshot `GMHHBD3R935X3V1S7KMG`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 637 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 33.7 msg/s; fetched 29.34 of 43.52 GB whole-message bytes (saved 32.6%); 21,400 GETs (0 top-ups), 19,121 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `Q8NPJHPBKK6RGH8XPFS0`, 2.67 GB on disk |
 | step5_check.py `--samples 8` | 21 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 37 | `cgan-ifs-6h-ens/IFS_20261022_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261022_00Z.nc` 281 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 37 | `cgan-ifs-6h-ens/IFS_20261022_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261022_00Z.nc` 281 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 1 | dry run  OK: 4 windows of finite 1x384x352x56 input in 1s |
 | step7_infer.py mvua-7d `--dry-run` | 3 | dry run  OK: 7 windows of finite 1x384x352x28 input in 2s |
 
@@ -126,7 +136,7 @@ Run 2026-10-30T08:55:11Z → 2026-10-30T09:06:31Z, **680 s (11.3 min)**.
 | step1_build_virtual.py | 48 | 742478 refs from 340 .index files on GCS in 25.4s; virtual snapshot `N74TDERSEJB8QNK5H9K0`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 568 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 37.7 msg/s; fetched 29.34 of 43.52 GB whole-message bytes (saved 32.6%); 21,401 GETs (1 top-ups), 19,060 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `CD3V269VA7F14C5SJGC0`, 2.67 GB on disk |
 | step5_check.py `--samples 8` | 20 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 39 | `cgan-ifs-6h-ens/IFS_20261023_00Z.nc` 46 MB, `cgan-ifs-7d-ens/IFS_20261023_00Z.nc` 282 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 39 | `cgan-ifs-6h-ens/IFS_20261023_00Z.nc` 46 MB, `cgan-ifs-7d-ens/IFS_20261023_00Z.nc` 282 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 2 | dry run  OK: 4 windows of finite 1x384x352x56 input in 1s |
 | step7_infer.py mvua-7d `--dry-run` | 3 | dry run  OK: 7 windows of finite 1x384x352x28 input in 2s |
 
@@ -139,7 +149,7 @@ Run 2026-10-30T09:06:31Z → 2026-10-30T09:18:17Z, **706 s (11.8 min)**.
 | step1_build_virtual.py | 48 | 742478 refs from 340 .index files on GCS in 24.4s; virtual snapshot `7EAG61CTGY26NRN2H5DG`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 593 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 36.2 msg/s; fetched 29.14 of 43.16 GB whole-message bytes (saved 32.5%); 21,405 GETs (5 top-ups), 18,956 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `Z5EDGE36TDNT8RNXHASG`, 2.67 GB on disk |
 | step5_check.py `--samples 8` | 21 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 39 | `cgan-ifs-6h-ens/IFS_20261024_00Z.nc` 46 MB, `cgan-ifs-7d-ens/IFS_20261024_00Z.nc` 281 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 39 | `cgan-ifs-6h-ens/IFS_20261024_00Z.nc` 46 MB, `cgan-ifs-7d-ens/IFS_20261024_00Z.nc` 281 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 2 | dry run  OK: 4 windows of finite 1x384x352x56 input in 1s |
 | step7_infer.py mvua-7d `--dry-run` | 3 | dry run  OK: 7 windows of finite 1x384x352x28 input in 2s |
 
@@ -152,7 +162,7 @@ Run 2026-10-30T09:18:17Z → 2026-10-30T09:29:19Z, **662 s (11.0 min)**.
 | step1_build_virtual.py | 47 | 742478 refs from 340 .index files on GCS in 25.1s; virtual snapshot `BWTVR9MSQMS84AC8DSRG`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 551 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 39.0 msg/s; fetched 29.53 of 43.52 GB whole-message bytes (saved 32.2%); 21,400 GETs (0 top-ups), 18,467 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `W5VRCDXZJQSFVDWTV3XG`, 2.68 GB on disk |
 | step5_check.py `--samples 8` | 20 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 39 | `cgan-ifs-6h-ens/IFS_20261025_00Z.nc` 46 MB, `cgan-ifs-7d-ens/IFS_20261025_00Z.nc` 279 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 39 | `cgan-ifs-6h-ens/IFS_20261025_00Z.nc` 46 MB, `cgan-ifs-7d-ens/IFS_20261025_00Z.nc` 279 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 3 | dry run  OK: 4 windows of finite 1x384x352x56 input in 1s |
 | step7_infer.py mvua-7d `--dry-run` | 2 | dry run  OK: 7 windows of finite 1x384x352x28 input in 2s |
 
@@ -165,7 +175,7 @@ Run 2026-10-30T09:29:20Z → 2026-10-30T09:40:34Z, **674 s (11.2 min)**.
 | step1_build_virtual.py | 47 | 742478 refs from 340 .index files on GCS in 24.5s; virtual snapshot `WVTNHK12G3VA56F4ME60`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 561 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 38.2 msg/s; fetched 29.74 of 43.73 GB whole-message bytes (saved 32.0%); 21,404 GETs (4 top-ups), 19,012 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `VEN1ADC2CFD6G8SJB4Y0`, 5.36 GB on disk |
 | step5_check.py `--samples 8` | 20 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 41 | `cgan-ifs-6h-ens/IFS_20261026_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261026_00Z.nc` 278 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 41 | `cgan-ifs-6h-ens/IFS_20261026_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261026_00Z.nc` 278 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 2 | dry run  OK: 4 windows of finite 1x384x352x56 input in 1s |
 | step7_infer.py mvua-7d `--dry-run` | 3 | dry run  OK: 7 windows of finite 1x384x352x28 input in 2s |
 
@@ -178,7 +188,7 @@ Run 2026-10-30T09:40:34Z → 2026-10-30T09:52:02Z, **688 s (11.5 min)**.
 | step1_build_virtual.py | 48 | 742478 refs from 340 .index files on GCS in 25.5s; virtual snapshot `6BTWSG8Q6Y9VB1TNMP4G`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 563 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 38.1 msg/s; fetched 29.90 of 43.92 GB whole-message bytes (saved 31.9%); 21,400 GETs (0 top-ups), 18,491 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `514HKBVS8ATA6VEFHMYG`, 2.66 GB on disk |
 | step5_check.py `--samples 8` | 21 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 48 | `cgan-ifs-6h-ens/IFS_20261027_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261027_00Z.nc` 276 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 48 | `cgan-ifs-6h-ens/IFS_20261027_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261027_00Z.nc` 276 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 3 | dry run  OK: 4 windows of finite 1x384x352x56 input in 2s |
 | step7_infer.py mvua-7d `--dry-run` | 5 | dry run  OK: 7 windows of finite 1x384x352x28 input in 5s |
 
@@ -191,7 +201,7 @@ Run 2026-10-30T09:52:02Z → 2026-10-30T10:03:22Z, **680 s (11.3 min)**.
 | step1_build_virtual.py | 49 | 742478 refs from 340 .index files on GCS in 24.3s; virtual snapshot `46Q5NME53X3ZRHYYF990`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 558 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 38.4 msg/s; fetched 30.10 of 44.13 GB whole-message bytes (saved 31.8%); 21,400 GETs (0 top-ups), 18,165 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `K3MMDMQ8PD4RXN7WVK1G`, 2.63 GB on disk |
 | step5_check.py `--samples 8` | 21 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 44 | `cgan-ifs-6h-ens/IFS_20261028_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261028_00Z.nc` 274 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 44 | `cgan-ifs-6h-ens/IFS_20261028_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261028_00Z.nc` 274 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 1 | dry run  OK: 4 windows of finite 1x384x352x56 input in 1s |
 | step7_infer.py mvua-7d `--dry-run` | 7 | dry run  OK: 7 windows of finite 1x384x352x28 input in 6s |
 
@@ -204,7 +214,7 @@ Run 2026-10-30T10:03:22Z → 2026-10-30T10:15:05Z, **703 s (11.7 min)**.
 | step1_build_virtual.py | 49 | 742478 refs from 340 .index files on GCS in 24.6s; virtual snapshot `8MBMQ9AJJA7FSFN46Q50`; read-back 8/8 chunks equal a direct decode |
 | step4_realize.py `--no-cluster --threads 12` | 576 | 14 fields x 30 steps = 420 blocks x 51 members = 21,420 messages; 37.3 msg/s; fetched 30.17 of 44.35 GB whole-message bytes (saved 32.0%); 21,412 GETs (12 top-ups), 18,000 of the first 21,400 messages (counter saved every 200) read from the GCS copy after AWS 503 Slow Down; store `5N708BM66SPWMMV9HSEG`, 2.60 GB on disk |
 | step5_check.py `--samples 8` | 21 | yes -- 420/420 chunks written; 8/8 bit-exact vs whole messages through the virtual store; **PASS** |
-| step6_sewaa_netcdf.py | 47 | `cgan-ifs-6h-ens/IFS_20261029_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261029_00Z.nc` 273 MB (51 members, sd ddof 0) |
+| step6_sewaa_netcdf.py | 47 | `cgan-ifs-6h-ens/IFS_20261029_00Z.nc` 45 MB, `cgan-ifs-7d-ens/IFS_20261029_00Z.nc` 273 MB (51 members, sd ddof 0, members onto the frame, then sd) |
 | step7_infer.py jurre-6h `--dry-run` | 2 | dry run  OK: 4 windows of finite 1x384x352x56 input in 1s |
 | step7_infer.py mvua-7d `--dry-run` | 8 | dry run  OK: 7 windows of finite 1x384x352x28 input in 7s |
 

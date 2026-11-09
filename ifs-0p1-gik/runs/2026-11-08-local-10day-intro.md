@@ -89,4 +89,14 @@ just before the generator. The weights were located during the run:
     messages bit-exact against it.
   - The section below is the rerun. `step1_append_when_published.sh` now waits
     for the `.grib2` files too.
+- **SEWAA NetCDFs regenerated on 2026-11-09.** The step6 times and the files
+  described below are as run: each member was put on the frame before the sd,
+  with `ddof 0`. Compared with Oxford's operational file (README §11), that sd
+  was 2–11% low. All 19 cycles' NetCDFs, 20261021–1108, were then rewritten
+  from the realized stores already on disk, with the sd taken over the 51
+  members on the native 0.1° grid before the frame average and `ddof 1`
+  (`step6_sewaa_netcdf.py` at `4e3acc4`). The median sd ratio to Oxford is
+  0.999 (6 h) and 1.000 (24 h), and the means are unchanged. This took 42–58 s
+  per cycle (mean 53 s), the same as before, with no new download. The
+  realized stores, steps 1–5 and the times above are unaffected.
 - The per-stage seconds are also in [`2026-11-08-local-10day-timing.tsv`](2026-11-08-local-10day-timing.tsv).
