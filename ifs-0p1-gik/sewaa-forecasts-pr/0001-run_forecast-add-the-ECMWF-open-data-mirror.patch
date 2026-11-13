@@ -1,0 +1,47 @@
+From 14000129399da545a949b94a2878fef883587cad Mon Sep 17 00:00:00 2001
+From: nishadhka <nishadhka@gmail.com>
+Date: Fri, 13 Nov 2026 07:35:43 +0000
+Subject: [PATCH] run_forecast: add the ECMWF open data mirror as the last IFS
+ source
+
+IFS_<date>_<HH>Z.nc for 6h and 24h, built daily from the ECMWF open data
+(IFS ENS 0.1 deg) by icpac-igad/cGAN_tutorial ifs-0p1-gik/daily_sewaa.sh and
+published on source.coop with Oxford's path layout. Last in IFS_SOURCES: 00z
+only, and ready ~14:00 UTC, after the 0.1 deg open data is complete.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ run_forecast.py | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/run_forecast.py b/run_forecast.py
+index 58a974b..bd66faf 100755
+--- a/run_forecast.py
++++ b/run_forecast.py
+@@ -3,8 +3,8 @@
+ 
+ Dataset selection via CGAN_DATASET environment variable (default: imerg).
+ Supports IMERG (6h + 24h), CHIRPS (24h), RFE (24h). IFS input data is fetched
+-over HTTP from the Oxford archive, falling back to megacorr.dynu.net and then the
+-ICPAC data portal (see IFS_SOURCES).
++over HTTP from the Oxford archive, falling back to megacorr.dynu.net, the ICPAC
++data portal and then files built from the ECMWF open data (see IFS_SOURCES).
+ 
+     CGAN_DATASET=imerg python run_forecast.py --accumulation 24h --date 20260920
+     CGAN_DATASET=chirps python run_forecast.py --date 20260920
+@@ -197,6 +197,12 @@ IFS_SOURCES = [
+      ("ICPAC data portal",
+      "https://icpac-data-portal-8979869085.europe-west1.run.app/cgan-data/"
+      "{accum}h_accumulations/{year}/{fname}"),
++    # Built daily from the ECMWF open data (IFS ENS 0.1 deg, s3://ecmwf-forecasts) by
++    # icpac-igad/cGAN_tutorial ifs-0p1-gik/daily_sewaa.sh; same layout and fields as
++    # Oxford's files. 00z only, ready ~14:00 UTC (after the 0.1 deg open data), so last.
++    ("ECMWF open data (ICPAC E4DRR, source.coop)",
++     "https://data.source.coop/e4drr-project/forecasts/ecmwf-ifs-0p1-sewaa/"
++     "{accum}h_accumulations/IFS_forecast_data/{year}/{fname}"),
+ ]
+ 
+ 
+-- 
+2.34.1
+

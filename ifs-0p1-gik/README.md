@@ -484,6 +484,8 @@ The IFS NetCDF is an intermediate: it is rebuilt from the realized store in ~5 m
 | `publish_local_to_source_coop.py`, `publish_ceph_to_source_coop.py` | Copy a store up, `repo` last |
 | `mem_monitor.py` | EWC: per-VM memory every N s |
 | `run_local.sh`, `run_ewc.sh` | End-to-end drivers (`run_ewc.sh` takes several cycles) |
+| `daily_sewaa.sh`, `systemd/sewaa-daily.{service,timer}` | The daily public mirror of the SEWAA IFS files: wait for ECMWF, `run_local.sh`, upload to source.coop, clean up (§11) |
+| `sewaa-forecasts-pr/` | The change to icpac-igad/SEWAA-forecasts `run_forecast.py` that adds the mirror to `IFS_SOURCES`, as a patch with the PR description |
 | `upload_files.py` | Copy finished files (the inference output) to source.coop or Ceph |
 | `logs/` | Logs of the runs measured in §0 |
 | `runs/` | Run reports. `make_local_run_report.py` turns a `run_local.sh` log and timing TSV into a Markdown report with one section per cycle; `2026-10-30-local-9day-*` and `2026-11-08-local-10day-*` are the runs in §0. `compare_with_oxford.py` compares our SEWAA NetCDFs with the operational ones (§11) |
@@ -551,6 +553,35 @@ The Oxford files are public. Its 6 h and 24 h files for 20261026 00z were compar
 - `cgan-ifs-7d-ens/` → `$STORE/forecasts/IFS_24h_forecast_data/`.
 
 Under docker (`CGAN_DATA_MOUNTED=1`) the folders are `{6,24}h_accumulations/IFS_forecast_data/`.
+
+**The daily public mirror (`daily_sewaa.sh`, from 2026-11-13).** The files are also published, in the path layout `run_forecast.py` expects:
+
+```
+https://data.source.coop/e4drr-project/forecasts/ecmwf-ifs-0p1-sewaa/{6,24}h_accumulations/IFS_forecast_data/<year>/IFS_<YYYYMMDD>_00Z.nc
+```
+
+The 6 h file comes from `cgan-ifs-6h-ens/`, the 24 h file from `cgan-ifs-7d-ens/`. 20261021 onwards is there. `sewaa-forecasts-pr/` holds the 8-line change that adds this as the last entry in SEWAA-forecasts' `IFS_SOURCES`, with the PR description; it is tested with `_fetch_ifs_data` and `is_valid_netcdf`.
+
+`daily_sewaa.sh [YYYYMMDD …]` (default: today) does, per cycle:
+1. waits until the four 360 h `.index` **and** `.grib2` files are on GCS, checking every 5 min for up to `WAIT_H` (10) h;
+2. runs `run_local.sh`;
+3. uploads both NetCDFs with `upload_files.py`, using the cached `source-coop login` credentials in a subshell only;
+4. checks each file's size over public HTTPS;
+5. deletes the cycle's realized store (recreatable, §7; `KEEP_STORE=1` keeps it);
+6. deletes local NetCDFs older than `NC_KEEP_DAYS` (30), each only once its public copy has the same size.
+
+A cycle already published is skipped (`FORCE=1` redoes it). One instance runs at a time (`flock`). `UPLOAD_ONLY=1` uploads files that are already made.
+
+**Run daily by `systemd/sewaa-daily.timer`** at 13:30 UTC, as user `ubuntu`. The 0.1° 00z run is usually complete on GCS at ~13:30–13:50 UTC, so the files are public at ~14:00. Install:
+
+```bash
+sudo cp systemd/sewaa-daily.service systemd/sewaa-daily.timer /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now sewaa-daily.timer
+systemctl list-timers sewaa-daily.timer      # next run
+journalctl -u sewaa-daily; tail /srv/state/ifs0p1/daily-sewaa.log
+```
+
+Disk per day: ~2.6 GB of realized store while it runs, then 0.33 GB of NetCDFs for 30 days, and ~17 MB of virtual store, which is kept.
 
 **The flow in `run_local.sh`.** No step needs credentials or writes anywhere but this machine:
 

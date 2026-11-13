@@ -1,0 +1,26 @@
+# Daily SEWAA IFS mirror (ifs-0p1-gik/daily_sewaa.sh, README 11): today's 00z cycle from the
+# ECMWF open data -> the two SEWAA NetCDFs -> source.coop. Install:
+#   sudo cp systemd/sewaa-daily.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sewaa-daily.timer
+# Logs: journalctl -u sewaa-daily  and  /srv/state/ifs0p1/daily-sewaa.log
+[Unit]
+Description=SEWAA IFS input files from the ECMWF open data, published to source.coop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/cGAN_tutorial/ifs-0p1-gik
+Environment=PY=/srv/state/ifs0p1/venv/bin/python
+Environment=TFPY=/srv/state/ifs0p1/venv-infer/bin/python
+Environment=OUTDIR=/srv/state/ifs0p1/nc9
+Environment=GAN_OUTDIR=/srv/state/ifs0p1/gan9
+Environment=IFS0P1_LOCAL_ROOT=/srv/state/ifs0p1/icechunk
+Environment=TIMING=/srv/state/ifs0p1/timing-daily.tsv
+Environment=HOME=/home/ubuntu
+Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash -c 'exec /home/ubuntu/cGAN_tutorial/ifs-0p1-gik/daily_sewaa.sh >> /srv/state/ifs0p1/daily-sewaa.log 2>&1'
+# the script waits up to 10 h for ECMWF, then ~10 min of work
+TimeoutStartSec=11h
+Nice=5
