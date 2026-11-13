@@ -17,6 +17,8 @@ The files have the same dimensions, variables, frame and valid times as Oxford's
 - **Means:** within 1.7%.
 - **Mean differences:** RMS ~2% of each field's spread, up to ~8% for `cp`.
 
+Timing against Oxford's routine, and the full checklist: [`../runs/2026-11-13-operational-readiness.md`](../runs/2026-11-13-operational-readiness.md).
+
 ## The change
 
 From `make_patch.sh https://storage.googleapis.com/<bucket>` (shown here with a placeholder bucket name):

@@ -563,6 +563,7 @@ gs://<GCS_BUCKET>/{6,24}h_accumulations/IFS_forecast_data/<year>/IFS_<YYYYMMDD>_
 The 6 h file comes from `cgan-ifs-6h-ens/`, the 24 h file from `cgan-ifs-7d-ens/`.
 - **Status 2026-11-13:** waiting for ICPAC to share the bucket and a service-account key with write access to it.
 - **Comparison with Oxford:** day by day, in `runs/2026-11-13-oxford-comparison.md`.
+- **Operational readiness:** in `runs/2026-11-13-operational-readiness.md`. It covers Oxford's routine (6 h at 00z, 06z, 12z and 18z, ready ~9 h after init; 24 h at 00z, ~11 h), when ours would be ready (20 min to 1.6 h after Oxford, once each product starts at its last needed step), and the checklist.
 - **The SEWAA-forecasts change:** in `sewaa-forecasts-pr/`. `make_patch.sh <bucket URL>` builds it once the bucket is known.
 - **source.coop (2026-11-13 only):** the files for 20261021–1112 were uploaded to `data.source.coop/e4drr-project/forecasts/ecmwf-ifs-0p1-sewaa/`. That was the first plan, and it is no longer uploaded to (`UPLOAD_SC=1` turns it back on).
 

@@ -5,6 +5,8 @@ Oxford's `IFS_<date>_00Z.nc` is the first source in icpac-igad/SEWAA-forecasts `
 - **The comparison:** `runs/compare_oxford_days.py` (with `compare_with_oxford.py`) downloads Oxford's 6 h and 24 h files, compares every field and valid time, and deletes the download. The rows are in [`2026-11-13-oxford-comparison.tsv`](2026-11-13-oxford-comparison.tsv).
 - **Coverage:** 22 days × 2 files, except that Oxford has no 24 h file for 20261106: 43 pairs.
 
+Timing, Oxford's routine (4 runs a day for 6 h) and what is still needed to replace it: [`2026-11-13-operational-readiness.md`](2026-11-13-operational-readiness.md).
+
 ## Result
 
 **Ours can replace Oxford's.**
