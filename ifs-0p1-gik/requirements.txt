@@ -11,3 +11,4 @@ pandas==3.0.3          # step1 (virtual store builder)
 pyarrow==25.0.0
 netCDF4==1.7.4         # step6 (cGAN NetCDF)
 boto3                  # publish_*_to_source_coop.py
+google-cloud-storage==3.4.1   # upload_files.py gcs: (daily_sewaa.sh)

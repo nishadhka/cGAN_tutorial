@@ -7,6 +7,11 @@ an object store, then (with --remove) delete the local copy.
     # EWC Ceph: AK/SK from --env
     python upload_files.py --to ceph:cgan-ifs-0p1-gan/20261021T00z --env ../.env gan/*.nc --remove
 
+    # Google Cloud Storage: a service-account key file in GOOGLE_APPLICATION_CREDENTIALS
+    # (or --env pointing at it); needs google-cloud-storage
+    python upload_files.py --to gcs:<bucket>/6h_accumulations/IFS_forecast_data/2026 \\
+        --env /path/sa-key.json nc/cgan-ifs-6h-ens/IFS_20261108_00Z.nc
+
 Multipart above 64 MiB (source.coop refuses single PUTs over ~100 MB). The size
 of every object is checked after upload. Credentials are never printed.
 """
@@ -40,15 +45,40 @@ def client(kind, env_file):
                         config=cfg), S.SC_BUCKET
 
 
+def upload_gcs(files, dest, key_file, remove):
+    """gcs:<bucket>/<prefix>: upload, then compare the object's size with the file."""
+    from google.cloud import storage
+    bucket_name, _, prefix = dest.partition("/")
+    key_file = key_file or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if not key_file:
+        sys.exit("gcs: needs --env <service-account key .json> or GOOGLE_APPLICATION_CREDENTIALS")
+    bucket = storage.Client.from_service_account_json(key_file).bucket(bucket_name)
+    for f in files:
+        name = f"{prefix.strip('/')}/{os.path.basename(f)}" if prefix else os.path.basename(f)
+        blob = bucket.blob(name, chunk_size=64 << 20)          # resumable, 64 MiB parts
+        blob.upload_from_filename(f, content_type="application/x-netcdf", timeout=1800)
+        blob.reload()
+        ok = blob.size == os.path.getsize(f)
+        print(f"gcs:{bucket_name}/{name}  {blob.size / 1e9:.2f} GB  {'ok' if ok else 'SIZE MISMATCH'}")
+        if not ok:
+            sys.exit(1)
+        if remove:
+            os.remove(f)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+")
-    ap.add_argument("--to", required=True, help="sourcecoop:<prefix> or ceph:<prefix>")
-    ap.add_argument("--env", default=None, help="Ceph AK/SK file (ceph: only)")
+    ap.add_argument("--to", required=True,
+                    help="sourcecoop:<prefix>, ceph:<prefix> or gcs:<bucket>/<prefix>")
+    ap.add_argument("--env", default=None,
+                    help="ceph: AK/SK file; gcs: service-account key .json")
     ap.add_argument("--remove", action="store_true", help="delete the local file once copied")
     a = ap.parse_args()
 
+    if a.to.startswith("gcs:"):
+        return upload_gcs(a.files, a.to[4:].strip("/"), a.env, a.remove)
     from boto3.s3.transfer import TransferConfig
     kind, prefix = S.parse(a.to)
     if kind == "local":
