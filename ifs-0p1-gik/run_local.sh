@@ -71,8 +71,11 @@ vd, d, r = sys.argv[1:]
 st = ic.local_filesystem_storage(vd)
 if not ic.Repository.exists(st):
     sys.exit(1)
-g = zarr.open_group(ic.Repository.open(st).readonly_session("main").store,
-                    path=f"0p1/{r}z", mode="r")
+try:      # the first cycle of a run hour has no group yet
+    g = zarr.open_group(ic.Repository.open(st).readonly_session("main").store,
+                        path=f"0p1/{r}z", mode="r")
+except zarr.errors.GroupNotFoundError:
+    sys.exit(1)
 want = (np.datetime64(f"{d[:4]}-{d[4:6]}-{d[6:]}T{r}") - np.datetime64("1970-01-01T00")) // np.timedelta64(1, "h")
 sys.exit(0 if want in g["time"][:] else 1)
 EOF

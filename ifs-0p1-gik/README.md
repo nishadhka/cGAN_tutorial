@@ -468,6 +468,7 @@ The IFS NetCDF is an intermediate: it is rebuilt from the realized store in ~5 m
 
 | File | Role |
 |---|---|
+| `RUNBOOK_20261116.md` | **The daily runbook**: environments, credentials, every script in order with its method, where everything is stored, how to run, check and troubleshoot |
 | `config.py` | Box, 14 fields, lead times, store names: **the one place to edit** |
 | `stores.py` | Store specs `local:` / `ceph:` / `sourcecoop:`, open helpers |
 | `cgan_dag.py` | Worker module: prefix read, virtual read, `read_write_block` |
@@ -554,7 +555,7 @@ The Oxford files are public. Its 6 h and 24 h files for 20261026 00z were compar
 
 Under docker (`CGAN_DATA_MOUNTED=1`) the folders are `{6,24}h_accumulations/IFS_forecast_data/`.
 
-**Daily upload to an ICPAC GCS bucket (`daily_sewaa.sh`), to replace the Oxford source.** The files go to a GCS bucket on ICPAC's side, in Oxford's path layout, so `run_forecast.py` can take them in place of Oxford's:
+**Daily upload to an ICPAC GCS bucket (`daily_sewaa.sh`), to replace the Oxford source.** Day-to-day operation: [`RUNBOOK_20261116.md`](RUNBOOK_20261116.md). The files go to a GCS bucket on ICPAC's side, in Oxford's path layout, so `run_forecast.py` can take them in place of Oxford's:
 
 ```
 gs://<GCS_BUCKET>/{6,24}h_accumulations/IFS_forecast_data/<year>/IFS_<YYYYMMDD>_00Z.nc
