@@ -95,9 +95,9 @@ Ready = ECMWF has published the last step the product needs, plus processing and
 | ✅ | SEWAA-forecasts change (`sewaa-forecasts-pr/make_patch.sh`) | ready; needs the bucket URL and the replace / keep-Oxford decision |
 | ⏳ | **ICPAC GCS bucket, a service-account key with write access, and public read** | waiting for ICPAC |
 | ⏳ | **Install the systemd timer** (two `sudo` commands, README §11) | waiting |
-| ❌ | **06z, 12z and 18z 6 h runs** (Oxford serves all four). `run_local.sh` already takes `YYYYMMDDHH` and refuses only the 7-day product at 06z/18z; `daily_sewaa.sh` and the timer are 00z only | to do |
-| ❌ | **Start each product as soon as its last step is published** (+54 h / +174 h) instead of waiting for +360 h: −3.3 h for 00z 6 h, −1.5 h for 24 h | to do in `daily_sewaa.sh` |
-| ❌ | **step1 limited to the needed steps.** It reads every `.index` file of the cycle, so it cannot run before +360 h (00z/12z) or +144 h (06z/18z) is published. A `--max-step` option is needed for the early start | to do in `step1_build_virtual.py` |
+| ◐ | **06z, 12z and 18z 6 h runs** (Oxford serves all four) | `daily_sewaa.sh` makes them (backfilled 20261020 06z – 1115 18z); the timer still covers only 00z |
+| ✅ | **Start each product as soon as its last step is published** (+54 h / +174 h) instead of waiting for +360 h: −3.3 h for 00z 6 h, −1.5 h for 24 h | done 2026-11-16 (`daily_sewaa.sh`, one pass per product); first run 20261116 00z |
+| ✅ | **step1 limited to the needed steps** (`--max-step`, into a throwaway store; `run_local.sh MAX_STEP`) | done 2026-11-16; on 20261115 06z the file is identical (32/32 variables) to one from the whole-run store |
 | ❌ | **Alerting on failure.** Today a failure is only in the log and the exit code; nobody is told | to do (e-mail or chat webhook from `daily_sewaa.sh`) |
 | ⚠️ | **One machine.** If this gateway is down, nothing is made. Disk has 19 GB free; the job deletes as it goes, but other work shares the disk | keep Oxford as the fallback while this holds |
 | ⚠️ | **Download time varies with ECMWF's buckets:** realize took 6.2–12.4 min for the same work. The early-start times above include the median, not the worst case | included in the margins below |

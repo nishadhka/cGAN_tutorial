@@ -100,13 +100,15 @@ def grib_key(era, date, run, hour, stream, part=None):
             f"{date}{run}0000-{hour}h-{suffix}")
 
 
-def index_refs(era, date, run, control_stream, threads=8):
+def index_refs(era, date, run, control_stream, threads=8, max_step=None):
     """Every ref of one (date, run), straight from the .index files on GCS.
 
+    max_step: only the steps up to it (a partial run, for an early start: the
+    6 h SEWAA file needs +54 h, published ~3 h before the run's last step).
     Returns (refs, n_dupes) with the columns build_ecmwf_icechunk.parse_par
     produces plus `number`.
     """
-    hours = B.STEPS_BY_RUN[run]
+    hours = [h for h in B.STEPS_BY_RUN[run] if max_step is None or h <= max_step]
     streams = ["enfo"] + (["oper"] if control_stream == "oper" else [])
     jobs = [(h, s, part) for h in hours for s in streams
             for part in SPLIT_ERAS.get(era, (None,))]
@@ -175,17 +177,25 @@ def open_or_create(storage):
     return icechunk.Repository.create(storage, cfg, authorize_virtual_chunk_access=auth)
 
 
-def write_date(repo, era_name, run, date, refs, overwrite=False):
+def write_date(repo, era_name, run, date, refs, overwrite=False, max_step=None):
     """One commit for one (era, run, date) -- build_ecmwf_icechunk.main's write
-    path, fed from refs instead of a pars directory."""
+    path, fed from refs instead of a pars directory.
+
+    max_step: refs only up to that step. They go at their own positions on the
+    run's full step axis, so the group's layout is the same as for a whole run;
+    the later steps have no refs (they read as NaN). Use a separate store for
+    partial runs (run_local.sh MAX_STEP), so a complete store stays complete."""
     era = B.ERAS[era_name]
     grp = f"{era_name}/{run}z"
     lev_idx = {float(v): i for i, v in enumerate(era["levels"])}
-    steps = np.array(sorted(refs.step_h.unique()), dtype="int32")
-    if list(steps) != B.STEPS_BY_RUN[run]:
-        raise SystemExit(f"{date} {run}z: {len(steps)} steps in the index, "
-                         f"expected {len(B.STEPS_BY_RUN[run])}")
-    step_idx = {h: i for i, h in enumerate(steps)}
+    full = B.STEPS_BY_RUN[run]
+    want = [h for h in full if max_step is None or h <= max_step]
+    have = sorted(int(h) for h in refs.step_h.unique())
+    if have != want:
+        raise SystemExit(f"{date} {run}z: {len(have)} steps in the index, expected {len(want)}"
+                         + (f" (up to +{max_step} h)" if max_step is not None else ""))
+    steps = np.array(full, dtype="int32")
+    step_idx = {h: i for i, h in enumerate(full)}
     bad = set(refs.loc[refs.levtype == "pl", "level"].dropna()) - set(lev_idx)
     if bad:
         raise SystemExit(f"levels {bad} outside the {era_name} superset")
@@ -274,8 +284,9 @@ def verify(storage, era_name, run, date, refs, n, seed):
     levels = [float(v) for v in era["levels"]]
     pl_vars = sorted(refs.loc[refs.levtype == "pl", "var"].unique())
     rng = random.Random(seed)
+    last = int(refs.step_h.max())          # the run's last step, or --max-step's
     picks = [refs[(refs.levtype == lt) & (refs.number == m) & (refs.step_h == s)]
-             for lt in ("sfc", "pl") for m in (0, 50) for s in (steps[0], steps[-1])]
+             for lt in ("sfc", "pl") for m in (0, 50) for s in (steps[0], last)]
     sample = pd.concat([c.iloc[[rng.randrange(len(c))]] for c in picks if len(c)]
                        + [refs.sample(max(0, n - len(picks)), random_state=seed)])
     ok, bad = 0, []
@@ -317,6 +328,9 @@ def main():
     ap.add_argument("--verify-only", action="store_true")
     ap.add_argument("--seed", type=int, default=1020)
     ap.add_argument("--overwrite-date", action="store_true")
+    ap.add_argument("--max-step", type=int, default=None,
+                    help="only the steps up to this lead time, h (a partial run, written on "
+                         "the full step axis; use a separate store for it)")
     args = ap.parse_args()
     if args.date < GCS_FIRST_DATE:
         raise SystemExit(f"{args.date} predates gs://ecmwf-open-data ({GCS_FIRST_DATE})"
@@ -326,7 +340,8 @@ def main():
     control = "oper" if era_name in OPER_CONTROL_ERAS else "enfo"
 
     t0 = _time.time()
-    refs, n_dupes, n_files = index_refs(era_name, args.date, args.run, control)
+    refs, n_dupes, n_files = index_refs(era_name, args.date, args.run, control,
+                                        max_step=args.max_step)
     t_idx = _time.time() - t0
     sfc, pl = B.split_levtypes(refs)
     print(f"{era_name}/{args.run}z {args.date}: {len(refs)} refs from "
@@ -352,7 +367,7 @@ def main():
     if not args.verify_only:
         t0 = _time.time()
         out = write_date(open_or_create(storage), era_name, args.run, args.date,
-                         refs, args.overwrite_date)
+                         refs, args.overwrite_date, args.max_step)
         print(f"  committed {out['n_set']} refs at {out['grp']}[time={out['ti']}] -> "
               f"{out['snap']} ({_time.time() - t0:.1f}s)"
               + (" -- new group" if out["created"] else ""))

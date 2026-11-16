@@ -11,16 +11,19 @@
 # files; 06z, 12z and 18z make the 6 h file only (PRODUCTS_12="jurre-6h mvua-7d" adds a
 # 12z 24 h file; 06z/18z stop at 144 h and cannot make it).
 #
-# Per cycle:
-#   1. wait until the run's last step (360 h for 00z/12z, 144 h for 06z/18z) has its four
-#      .index AND .grib2 files on GCS (GCS can show the .index first; step1 --verify then
-#      fails on a reference into a missing file). step1 reads every .index file of the run.
-#   2. run_local.sh <date><HH> with BUILD_VD=1 and the products above
+# Per cycle, one pass per product, each as soon as ECMWF has published what it needs:
+#   1. wait until that product's last step has its four .index AND .grib2 files on GCS:
+#      +54 h for the 6 h file (jurre-6h), +174 h for the 24 h file (mvua-7d). That is ~3 h
+#      and ~1.5 h before the run's last step (+360 h): 00z +54 h ~10:28, +174 h ~12:07 UTC.
+#      (GCS can show the .index before the .grib2; step1 --verify then fails.)
+#   2. run_local.sh <date><HH> with PRODUCTS=<product> MAX_STEP=<that step>: step1 builds a
+#      throwaway virtual store of the run up to that step only (step1 --max-step); the
+#      result is identical to a run from the whole-run store (tested on 20261115 06z)
 #   3. upload  $OUTDIR/cgan-ifs-6h-ens/IFS_<date>_<HH>Z.nc -> gs://<GCS_BUCKET>/<GCS_PATH with accum=6>/
 #              $OUTDIR/cgan-ifs-7d-ens/IFS_<date>_<HH>Z.nc -> gs://<GCS_BUCKET>/<GCS_PATH with accum=24>/
 #      GCS_PATH defaults to Oxford's layout, {accum}h_accumulations/IFS_forecast_data/{year},
 #      and each object's size is checked after upload
-#   4. delete the cycle's realized store (it can be recreated from the virtual store;
+#   4. delete the pass's realized store and early virtual store (recreatable;
 #      KEEP_STORE=1 keeps it), and local NetCDFs older than NC_KEEP_DAYS once their
 #      uploaded copy has the same size. Nothing is deleted when no upload target is set.
 #
@@ -61,10 +64,6 @@ products_of() {   # <HH> -> the products this run makes
   case $1 in 00) echo "jurre-6h mvua-7d" ;; 12) echo "${PRODUCTS_12:-jurre-6h}" ;; *) echo "jurre-6h" ;; esac
 }
 
-accums_of() {   # <HH> -> "6h:6", and "7d:24" if the run makes the 24 h product
-  echo "6h:6"; [[ " $(products_of "$1") " == *" mvua-7d "* ]] && echo "7d:24"
-}
-
 gcs_dir() {   # <accum 6|24> <year> -> object folder in the bucket
   local p=${GCS_PATH//\{accum\}/$1}; echo "${p//\{year\}/$2}"
 }
@@ -86,40 +85,40 @@ EOF
   fi
 }
 
-published() {   # <date> <HH>: the four last-step .index and .grib2 files of the run are on GCS
-  local d=$1 h=$2 s x last
-  last=$({ [ "$h" = 00 ] || [ "$h" = 12 ]; } && echo 360 || echo 144)
-  for s in enfo/${d}${h}0000-${last}h-enfo-ef-pl enfo/${d}${h}0000-${last}h-enfo-ef-sfc \
-           oper/${d}${h}0000-${last}h-oper-fc-pl oper/${d}${h}0000-${last}h-oper-fc-sfc; do
+published() {   # <date> <HH> <step>: the four .index and .grib2 files of that step are on GCS
+  local d=$1 h=$2 st=$3 s x
+  for s in enfo/${d}${h}0000-${st}h-enfo-ef-pl enfo/${d}${h}0000-${st}h-enfo-ef-sfc \
+           oper/${d}${h}0000-${st}h-oper-fc-pl oper/${d}${h}0000-${st}h-oper-fc-sfc; do
     for x in index grib2; do
       [ "$(curl -s -o /dev/null -w '%{http_code}' -I "$G/$d/${h}z/ifs/0p1/$s.$x")" = 200 ] || return 1
     done
   done
 }
 
-upload() {   # <date> <HH>: the run's NetCDFs to the bucket (and source.coop with UPLOAD_SC=1)
-  local d=$1 h=$2 y=${1:0:4} p a f n ok=0
-  for p in $(accums_of "$h"); do
-    f=$OUT/cgan-ifs-${p%%:*}-ens/IFS_${d}_${h}Z.nc; a=${p##*:}
-    [ -s "$f" ] || { echo "!!!! $f missing"; return 1; }
-    if [ -n "${GCS_BUCKET:-}" ]; then
-      $PY "$D/upload_files.py" --to "gcs:$GCS_BUCKET/$(gcs_dir "$a" "$y")" "$f" \
-        || { echo "!!!! upload of $f to gs://$GCS_BUCKET failed"; return 1; }
-      n=$(remote_size "$a" "$d" "$h")
-      if [ "$n" = "$(stat -c %s "$f")" ]; then
-        echo "    gs://$GCS_BUCKET/$(gcs_dir "$a" "$y")/IFS_${d}_${h}Z.nc ($n bytes${GCS_PUBLIC_URL:+, public})"
-      else
-        echo "!!!! size of the ${a}h copy in the bucket is '${n}', local $(stat -c %s "$f")"; ok=1
-      fi
+last_step_of() {   # <product> -> the last lead time it needs, h (config.PRODUCTS)
+  case $1 in jurre-6h) echo 54 ;; mvua-7d) echo 174 ;; esac
+}
+
+upload() {   # <date> <HH> <folder 6h|7d> <accum 6|24>: one NetCDF to the bucket (and source.coop)
+  local d=$1 h=$2 fo=$3 a=$4 y=${1:0:4} f n
+  f=$OUT/cgan-ifs-${fo}-ens/IFS_${d}_${h}Z.nc
+  [ -s "$f" ] || { echo "!!!! $f missing"; return 1; }
+  if [ -n "${GCS_BUCKET:-}" ]; then
+    $PY "$D/upload_files.py" --to "gcs:$GCS_BUCKET/$(gcs_dir "$a" "$y")" "$f" \
+      || { echo "!!!! upload of $f to gs://$GCS_BUCKET failed"; return 1; }
+    n=$(remote_size "$a" "$d" "$h")
+    if [ "$n" = "$(stat -c %s "$f")" ]; then
+      echo "    gs://$GCS_BUCKET/$(gcs_dir "$a" "$y")/IFS_${d}_${h}Z.nc ($n bytes${GCS_PUBLIC_URL:+, public})"
+    else
+      echo "!!!! size of the ${a}h copy in the bucket is '${n}', local $(stat -c %s "$f")"; return 1
     fi
-    if [ "${UPLOAD_SC:-0}" = 1 ]; then
-      ( [ -n "${SC_ENV:-}" ] && { set -a; . "$SC_ENV"; set +a; }
-        eval "$("$SOURCE_COOP" creds --format env)" || exit 1
-        $PY "$D/upload_files.py" --to "sourcecoop:$SC_PREFIX/${a}h_accumulations/IFS_forecast_data/$y" "$f"
-      ) || { echo "!!!! upload of $f to source.coop failed"; ok=1; }
-    fi
-  done
-  return $ok
+  fi
+  if [ "${UPLOAD_SC:-0}" = 1 ]; then
+    ( [ -n "${SC_ENV:-}" ] && { set -a; . "$SC_ENV"; set +a; }
+      eval "$("$SOURCE_COOP" creds --format env)" || exit 1
+      $PY "$D/upload_files.py" --to "sourcecoop:$SC_PREFIX/${a}h_accumulations/IFS_forecast_data/$y" "$f"
+    ) || { echo "!!!! upload of $f to source.coop failed"; return 1; }
+  fi
 }
 
 CYCLES=("$@"); [ ${#CYCLES[@]} = 0 ] && CYCLES=("$(date -u +%Y%m%d)00")
@@ -128,39 +127,44 @@ CYCLES=("$@"); [ ${#CYCLES[@]} = 0 ] && CYCLES=("$(date -u +%Y%m%d)00")
 rc=0
 for c in "${CYCLES[@]}"; do
   d=${c:0:8}; h=${c:8:2}; h=${h:-00}
-  export PRODUCTS; PRODUCTS=$(products_of "$h")
-  echo "################ $d ${h}z ($PRODUCTS)  $(date -u +%FT%TZ)"
-  if [ "${UPLOAD_ONLY:-0}" != 1 ] && [ "${FORCE:-0}" != 1 ] && [ -n "${GCS_BUCKET:-}" ]; then
-    have=1
-    for p in $(accums_of "$h"); do [ -n "$(remote_size "${p##*:}" "$d" "$h")" ] || have=0; done
-    [ $have = 1 ] && { echo "    $d ${h}z already in gs://$GCS_BUCKET; skipped (FORCE=1 redoes it)"; continue; }
-  fi
-  if [ "${UPLOAD_ONLY:-0}" != 1 ]; then
-    n=0
-    until published "$d" "$h"; do
-      [ $n -ge $(( ${WAIT_H:-10} * 12 )) ] && { echo "!!!! $d ${h}z not published after ${WAIT_H:-10} h"; rc=1; continue 2; }
-      [ $n = 0 ] && echo "#### waiting for $d ${h}z (last step's .index and .grib2 on GCS)  $(date -u +%FT%TZ)"
-      n=$((n + 1)); sleep 300
-    done
-    bash "$D/run_local.sh" "$d$h" || { echo "!!!! $d ${h}z run_local.sh FAILED"; rc=1; continue; }
-  fi
-  if [ "${UPLOAD:-1}" = 1 ] && { [ -n "${GCS_BUCKET:-}" ] || [ "${UPLOAD_SC:-0}" = 1 ]; }; then
-    t0=$(date +%s)
-    upload "$d" "$h" || { rc=1; continue; }
-    echo "    [time] upload $(( $(date +%s) - t0 ))s"
-    if [ -n "${GCS_BUCKET:-}" ]; then
-      if [ "${UPLOAD_ONLY:-0}" != 1 ] && [ "${KEEP_STORE:-0}" != 1 ]; then
-        s=$ROOT/ecmwf-ifs-0p1-cgan14-$TAG/${d}T${h}z-$(echo "$PRODUCTS" | tr ' ' '\n' | sort | paste -sd+)
-        [ -d "$s" ] && rm -rf "$s" && echo "    removed realized store $s (recreatable: README 7)"
-      fi
-      # local NetCDFs older than NC_KEEP_DAYS, each only once its copy in the bucket has the same size
-      find "$OUT/cgan-ifs-6h-ens" "$OUT/cgan-ifs-7d-ens" -name 'IFS_*Z.nc' \
-           -mtime +"${NC_KEEP_DAYS:-30}" 2>/dev/null | while read -r f; do
-        b=$(basename "$f"); a=$([[ $f == *cgan-ifs-6h-ens* ]] && echo 6 || echo 24)
-        n=$(remote_size "$a" "${b:4:8}" "${b:13:2}")
-        [ "$n" = "$(stat -c %s "$f")" ] && rm -f "$f" && echo "    removed old $f (in gs://$GCS_BUCKET)"
-      done
+  for prod in $(products_of "$h"); do
+    case $prod in jurre-6h) fo=6h; a=6 ;; mvua-7d) fo=7d; a=24 ;; esac
+    st=$(last_step_of "$prod")
+    echo "################ $d ${h}z $prod (from +${st} h)  $(date -u +%FT%TZ)"
+    if [ "${UPLOAD_ONLY:-0}" != 1 ] && [ "${FORCE:-0}" != 1 ] && [ -n "${GCS_BUCKET:-}" ] \
+       && [ -n "$(remote_size "$a" "$d" "$h")" ]; then
+      echo "    $d ${h}z $prod already in gs://$GCS_BUCKET; skipped (FORCE=1 redoes it)"; continue
     fi
+    if [ "${UPLOAD_ONLY:-0}" != 1 ]; then
+      n=0
+      until published "$d" "$h" "$st"; do
+        [ $n -ge $(( ${WAIT_H:-10} * 12 )) ] && { echo "!!!! $d ${h}z +${st} h not published after ${WAIT_H:-10} h"; rc=1; continue 3; }
+        [ $n = 0 ] && echo "#### waiting for $d ${h}z +${st} h (.index and .grib2 on GCS)  $(date -u +%FT%TZ)"
+        n=$((n + 1)); sleep 300
+      done
+      PRODUCTS=$prod MAX_STEP=$st bash "$D/run_local.sh" "$d$h" \
+        || { echo "!!!! $d ${h}z $prod run_local.sh FAILED"; rc=1; continue; }
+    fi
+    if [ "${UPLOAD:-1}" = 1 ] && { [ -n "${GCS_BUCKET:-}" ] || [ "${UPLOAD_SC:-0}" = 1 ]; }; then
+      t0=$(date +%s)
+      upload "$d" "$h" "$fo" "$a" || { rc=1; continue; }
+      echo "    [time] upload $(( $(date +%s) - t0 ))s"
+      if [ -n "${GCS_BUCKET:-}" ] && [ "${UPLOAD_ONLY:-0}" != 1 ] && [ "${KEEP_STORE:-0}" != 1 ]; then
+        for s in "$ROOT/ecmwf-ifs-0p1-cgan14-$TAG/${d}T${h}z-$prod" \
+                 "$ROOT/ecmwf-ifs-0p1-icechunk-vd-early/${d}T${h}z-s$st"; do
+          [ -d "$s" ] && rm -rf "$s" && echo "    removed $s (recreatable: README 7)"
+        done
+      fi
+    fi
+  done
+  if [ -n "${GCS_BUCKET:-}" ]; then
+    # local NetCDFs older than NC_KEEP_DAYS, each only once its copy in the bucket has the same size
+    find "$OUT/cgan-ifs-6h-ens" "$OUT/cgan-ifs-7d-ens" -name 'IFS_*Z.nc' \
+         -mtime +"${NC_KEEP_DAYS:-30}" 2>/dev/null | while read -r f; do
+      b=$(basename "$f"); a=$([[ $f == *cgan-ifs-6h-ens* ]] && echo 6 || echo 24)
+      n=$(remote_size "$a" "${b:4:8}" "${b:13:2}")
+      [ "$n" = "$(stat -c %s "$f")" ] && rm -f "$f" && echo "    removed old $f (in gs://$GCS_BUCKET)"
+    done
   fi
   df -h "$ROOT" | tail -1
 done

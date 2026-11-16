@@ -19,6 +19,9 @@
 #   VD                  virtual store spec (default: the public one on source.coop)
 #   BUILD_VD=1          build/append the cycle in a LOCAL virtual store first
 #                       (step1) and read that instead; needs no upload either
+#   MAX_STEP=<h>        early start: step1 only up to +<h> h into a throwaway store
+#                       ($IFS0P1_LOCAL_ROOT/ecmwf-ifs-0p1-icechunk-vd-early/<run>-s<h>);
+#                       e.g. 54 for jurre-6h, 174 for mvua-7d (daily_sewaa.sh sets it)
 #   IFS0P1_LOCAL_ROOT   stores (default ~/icechunk-local); OUTDIR (./nc); GAN_OUTDIR (./gan)
 #   THREADS (12 block threads), MEMBERS (all 51), NC_MEMBERS (all), DDOF (1)
 #   CLUSTER=1           step4 on a Frisky local cluster instead: WORKERS (2) x THREADS (4)
@@ -62,7 +65,16 @@ unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_ENDPOINT_URL
 case $RUN in 06|18) [[ " $PRODUCTS " == *" mvua-7d "* ]] && {
   echo "${RUN}z stops at 144 h: mvua-7d needs +174 h, use 00z or 12z"; exit 2; } ;; esac
 
-if [ "${BUILD_VD:-0}" = 1 ]; then
+if [ -n "${MAX_STEP:-}" ]; then
+  # early start: a throwaway virtual store of the run up to +MAX_STEP h only (step1
+  # --max-step), so step 4 can start before ECMWF has published the whole run
+  VDDIR=$ROOT/ecmwf-ifs-0p1-icechunk-vd-early/${DATE}T${RUN}z-s$MAX_STEP; VD=local:$VDDIR
+  echo "=== step1 early virtual store $VDDIR (steps up to +${MAX_STEP} h)"
+  rm -rf "$VDDIR"
+  $PY "$D/step1_build_virtual.py" --date $DATE --run $RUN --resolution 0p1 --store "$VDDIR" \
+      --max-step "$MAX_STEP" --verify 8 2>&1 | grep --line-buffered -v -E "$F"
+  tick step1_virtual
+elif [ "${BUILD_VD:-0}" = 1 ]; then
   VDDIR=$ROOT/ecmwf-ifs-0p1-icechunk-vd; VD=local:$VDDIR
   echo "=== step1 local virtual store $VDDIR"
   if ! $PY - "$VDDIR" "$DATE" "$RUN" <<'EOF'
