@@ -72,10 +72,10 @@ All 12 files agree to within ~2% of a field's spread (median). The worst field i
 - **Probability of ≥ 5 mm/day:** within 0.17 percentage points.
 - **Correlation with the frontend product:** ours minus operational input is -0.0005 … +0.0002 for P ≥ 0.208 mm/h, and -0.0015 … +0.0015 for P ≥ 1.0 mm/h.
 
-The 50-member forecasts sit closer to the 1000-member frontend product than the 20-member ones did (correlation ~0.97–0.99 against ~0.93–0.96). They are still equally close from either input.
+The 50-member forecasts sit closer to the 1000-member frontend product than the 20-member ones did (correlation ~0.95–0.99 against ~0.93–0.96, for P ≥ 0.208 mm/h). They are still equally close from either input.
 
 ## 3. Conclusion
 
-At all four run times and for both products, the GIK input gives SEWAA's cGAN the same forecast as the operational Oxford input, within ~2% in the ensemble mean and a few hundredths of a percentage point in probability. The input differences of ~2% of a field's spread do not grow through the model; they shrink. Our input can serve as an equivalent alternative to Oxford's.
+At all four run times and for both products, the GIK input gives SEWAA's cGAN the same forecast as the operational Oxford input, within ~2% in the ensemble mean and under 0.2 percentage points in probability. The input differences of ~2% of a field's spread do not grow through the model; they shrink. Our input can serve as an equivalent alternative to Oxford's.
 
 Data: [`2026-11-20-verify10-inputs.tsv`](2026-11-20-verify10-inputs.tsv), [`2026-11-20-verify10-cgan.tsv`](2026-11-20-verify10-cgan.tsv). Time on this machine (8 vCPU, no GPU): ~130 s per 6 h run and input, ~115 s per 24 h run (7 leads) at 50 members.
