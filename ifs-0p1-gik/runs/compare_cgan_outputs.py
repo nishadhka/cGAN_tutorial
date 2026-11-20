@@ -73,26 +73,29 @@ def main():
     from google.cloud import storage
     bucket = storage.Client.from_service_account_json(
         os.environ["GOOGLE_APPLICATION_CREDENTIALS"]).bucket("cgan-cloud-run")
-    cols = (["date", "product", "lead_h", "ratio", "corr", "rms"] + [f"dp_{t}" for t in THR]
+    cols = (["run", "product", "lead_h", "ratio", "corr", "rms"] + [f"dp_{t}" for t in THR]
             + [f"{p}_{t}" for t in THR for p in ("pop", "poper", "pours", "coper", "cours")])
     new = not os.path.exists(a.tsv)
     with open(a.tsv, "a") as out, tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(a.tsv))) as tmp:
         if new:
             out.write("\t".join(cols) + "\n")
-        for d in a.dates:
+        for c in a.dates:                  # YYYYMMDD (00z) or YYYYMMDDHH
+            d, hh = c[:8], (c[8:10] or "00")
             for prod, leads in LEADS.items():
+                if prod == "24h" and hh != "00":
+                    continue
                 for k, h in leads:
-                    f = {s: os.path.join(a.gan, s, prod, f"GAN_{d}_00Z.nc" if prod == "6h"
+                    f = {s: os.path.join(a.gan, s, prod, f"GAN_{d}_{hh}Z.nc" if prod == "6h"
                                          else f"GAN_{d}_00Z_v{k}.nc") for s in ("oper", "ours")}
                     if not all(os.path.exists(p) for p in f.values()):
                         continue
                     kk = k if prod == "6h" else 0
                     xo, xu = members(f["oper"], kk), members(f["ours"], kk)
                     eo, eu = xo.mean(0), xu.mean(0)
-                    row = [d, prod, str(h), eu.mean() / eo.mean() if eo.mean() > 0 else np.nan,
+                    row = [d + hh, prod, str(h), eu.mean() / eo.mean() if eo.mean() > 0 else np.nan,
                            corr(eu, eo), np.sqrt(((eu - eo) ** 2).mean()) / eo.std()]
                     row += [np.abs(prob(xu, t) - prob(xo, t)).mean() for t in THR]
-                    blob = bucket.get_blob(f"interface/imerg/counts_{prod}/{d[:4]}/counts_{d}_00_{h}h.nc")
+                    blob = bucket.get_blob(f"interface/imerg/counts_{prod}/{d[:4]}/counts_{d}_{hh}_{h}h.nc")
                     if blob is None:
                         row += [np.nan] * (5 * len(THR))
                     else:
@@ -103,7 +106,7 @@ def main():
                             row += [pop.mean(), po.mean(), pu.mean(), corr(po, pop), corr(pu, pop)]
                     out.write("\t".join(x if isinstance(x, str) else f"{x:.4f}" for x in row) + "\n")
                     out.flush()
-            print(d, "done", flush=True)
+            print(c, "done", flush=True)
 
 
 if __name__ == "__main__":
