@@ -38,6 +38,9 @@
 #   GCS_PUBLIC_URL        e.g. https://storage.googleapis.com/<bucket> if the bucket is
 #                         public: the size checks then go over HTTPS, as run_forecast.py reads
 #   PRODUCTS_12           the 12z products (jurre-6h)
+#   OPER_FILL=1           after each upload, copy the file into SEWAA's operational IFS folder
+#                         (gs://cgan-cloud-run/forecasts/IFS_{6,24}h_forecast_data/) ONLY if no
+#                         file is there yet: a backup for runs Oxford misses (oper_fill.py)
 #   UPLOAD_SC=1           also upload to source.coop (SC_PREFIX, forecasts/ecmwf-ifs-0p1-sewaa),
 #                         with the cached `source-coop login`; off since 2026-11-13
 #   UPLOAD (1), UPLOAD_ONLY (0), FORCE (0), KEEP_STORE (0), NC_KEEP_DAYS (30), WAIT_H (10)
@@ -149,6 +152,12 @@ for c in "${CYCLES[@]}"; do
       t0=$(date +%s)
       upload "$d" "$h" "$fo" "$a" || { rc=1; continue; }
       echo "    [time] upload $(( $(date +%s) - t0 ))s"
+      # backup for SEWAA's operational jobs: into gs://cgan-cloud-run/forecasts/IFS_<a>h_forecast_data/
+      # only if that slot is empty (oper_fill.py; never replaces Oxford's file)
+      if [ "${OPER_FILL:-0}" = 1 ] && [ -n "${GCS_BUCKET:-}" ]; then
+        $PY "$D/oper_fill.py" --src-bucket "$GCS_BUCKET" --src-path "$GCS_PATH" "$d$h:$a" 2>&1 \
+          | grep -E "^(FILLED|PRESENT|NO-SOURCE|ERROR)" | sed 's/^/    oper: /'
+      fi
       if [ -n "${GCS_BUCKET:-}" ] && [ "${UPLOAD_ONLY:-0}" != 1 ] && [ "${KEEP_STORE:-0}" != 1 ]; then
         for s in "$ROOT/ecmwf-ifs-0p1-cgan14-$TAG/${d}T${h}z-$prod" \
                  "$ROOT/ecmwf-ifs-0p1-icechunk-vd-early/${d}T${h}z-s$st"; do
