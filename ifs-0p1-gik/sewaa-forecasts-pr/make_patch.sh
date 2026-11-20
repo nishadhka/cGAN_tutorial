@@ -23,9 +23,10 @@ oxford = '''    ("University of Oxford",
      "https://rain.physics.ox.ac.uk/ICPAC/operational/{accum}h_accumulations/"
      "IFS_forecast_data/{year}/{fname}"),
 '''
-icpac = f'''    # ICPAC's bucket: IFS_<date>_00Z.nc built daily from the ECMWF open data (IFS ENS
-    # 0.1 deg) by icpac-igad/cGAN_tutorial ifs-0p1-gik/daily_sewaa.sh, in the same
-    # layout, fields and statistics as Oxford's files (00z, ready ~14:00 UTC).
+icpac = f'''    # ICPAC's bucket: IFS_<date>_<HH>Z.nc built from the ECMWF open data (IFS ENS 0.1 deg)
+    # by icpac-igad/cGAN_tutorial ifs-0p1-gik/daily_sewaa.sh, in the same layout, fields
+    # and statistics as Oxford's files: 6h at 00/06/12/18z, 24h at 00z, each ~1-1.5 h
+    # after Oxford's (00z 6h ~10:30, 24h ~12:20 UTC).
     ("ICPAC GCS (ECMWF open data)",
      "{base}/{{accum}}h_accumulations/"
      "IFS_forecast_data/{{year}}/{{fname}}"),

@@ -1,0 +1,48 @@
+From 5c345de7eb727e727e5ab4526bf91332a6b14b66 Mon Sep 17 00:00:00 2001
+From: nishadhka <nishadhka@gmail.com>
+Date: Fri, 20 Nov 2026 06:53:28 +0000
+Subject: [PATCH] run_forecast: ICPAC GCS bucket as the IFS source, before
+ Oxford
+
+IFS_<date>_00Z.nc for 6h and 24h, built daily from the ECMWF open data by
+icpac-igad/cGAN_tutorial ifs-0p1-gik/daily_sewaa.sh and uploaded to https://storage.googleapis.com/sewaa-cgan-input-0p1-open-data,
+in Oxford's layout. Compared with Oxford's files day by day: see
+cGAN_tutorial ifs-0p1-gik/runs/2026-11-13-oxford-comparison.md.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ run_forecast.py | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/run_forecast.py b/run_forecast.py
+index 58a974b..7cda7d0 100755
+--- a/run_forecast.py
++++ b/run_forecast.py
+@@ -3,8 +3,8 @@
+ 
+ Dataset selection via CGAN_DATASET environment variable (default: imerg).
+ Supports IMERG (6h + 24h), CHIRPS (24h), RFE (24h). IFS input data is fetched
+-over HTTP from the Oxford archive, falling back to megacorr.dynu.net and then the
+-ICPAC data portal (see IFS_SOURCES).
++over HTTP from ICPAC's bucket of files built from the ECMWF open data, falling back to
++the Oxford archive, megacorr.dynu.net and then the ICPAC data portal (see IFS_SOURCES).
+ 
+     CGAN_DATASET=imerg python run_forecast.py --accumulation 24h --date 20260920
+     CGAN_DATASET=chirps python run_forecast.py --date 20260920
+@@ -188,6 +188,13 @@ _CURL_VERSION = None
+ # read from the same IFS archive, so a single HTTP fallback chain covers
+ # all of them without any per-dataset download configuration.
+ IFS_SOURCES = [
++    # ICPAC's bucket: IFS_<date>_<HH>Z.nc built from the ECMWF open data (IFS ENS 0.1 deg)
++    # by icpac-igad/cGAN_tutorial ifs-0p1-gik/daily_sewaa.sh, in the same layout, fields
++    # and statistics as Oxford's files: 6h at 00/06/12/18z, 24h at 00z, each ~1-1.5 h
++    # after Oxford's (00z 6h ~10:30, 24h ~12:20 UTC).
++    ("ICPAC GCS (ECMWF open data)",
++     "https://storage.googleapis.com/sewaa-cgan-input-0p1-open-data/{accum}h_accumulations/"
++     "IFS_forecast_data/{year}/{fname}"),
+     ("University of Oxford",
+      "https://rain.physics.ox.ac.uk/ICPAC/operational/{accum}h_accumulations/"
+      "IFS_forecast_data/{year}/{fname}"),
+-- 
+2.34.1
+
