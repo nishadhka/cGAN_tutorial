@@ -468,6 +468,7 @@ The IFS NetCDF is an intermediate: it is rebuilt from the realized store in ~5 m
 
 | File | Role |
 |---|---|
+| `SEWAA_OPERATIONAL_ROUTINE.md` | SEWAA's operational cGAN as deployed: Cloud Build, the four Cloud Run jobs and their schedule, each job's bucket mounts, the models per channel (IMERG 6 h/24 h, CHIRPS, RFE2), gaps, and where the open-data files fit |
 | `RUNBOOK_20261116.md` | **The daily runbook**: environments, credentials, every script in order with its method, where everything is stored, how to run, check and troubleshoot |
 | `config.py` | Box, 14 fields, lead times, store names: **the one place to edit** |
 | `stores.py` | Store specs `local:` / `ceph:` / `sourcecoop:`, open helpers |

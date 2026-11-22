@@ -1,0 +1,166 @@
+# The SEWAA cGAN operational routine (Cloud Run), as deployed on 2026-11-22
+
+How ICPAC's operational cGAN rainfall forecasts are made today. That covers the code, the Cloud Build deployment, the Cloud Run jobs and their schedule, the bucket each job mounts, the models, and what the frontend reads. It also says where the files made here from the ECMWF open data (`daily_sewaa.sh`, [RUNBOOK_20261116.md](RUNBOOK_20261116.md)) fit in.
+
+**Sources:**
+- `icpac-igad/SEWAA-forecasts`, branch `main` @ **`4fc67ef`** (2026-11-04, PR #18; unchanged since): `cloudbuild.yaml`, `deploy/setup-cloud-scheduler.sh`, `auto_forecasts.py`, `run_forecast.py`, `dataset_config.py`, `forecast.yaml` / `forecast_operational.yaml`, `docker-compose.yml`, `Dockerfile`.
+- A read-only inventory of `gs://cgan-cloud-run` with the `coiled-data@sewaa-416306` key (22,413 objects on 2026-11-19; [runs/2026-11-20-cgan-cloud-run-inventory.txt](runs/2026-11-20-cgan-cloud-run-inventory.txt)).
+- The comparisons in [runs/2026-11-20-operational-vs-gik-intercomparison.md](runs/2026-11-20-operational-vs-gik-intercomparison.md) and [runs/2026-11-20-verification-10-cases.md](runs/2026-11-20-verification-10-cases.md).
+
+---
+
+## 1. The chain at a glance
+
+```
+ECMWF IFS ENS ──► Oxford builds IFS_<date>_<HH>Z.nc (ens. mean + sd, 384×352 frame)
+                   rain.physics.ox.ac.uk/ICPAC/operational/{6,24}h_accumulations/IFS_forecast_data/<year>/
+                        │  6 h: 00/06/12/18z, ~9 h after init;  24 h: 00z, ~11 h after init
+                        ▼
+Cloud Scheduler ──(every 30 min)──► Cloud Run Jobs (image cgan-v3, europe-west1, project sewaa-416306)
+   cgan-jobs-imerg-6h │ cgan-jobs-imerg-24h │ cgan-jobs-chirps-24h │ cgan-jobs-rfe-24h
+                        │  python auto_forecasts.py --dataset <d> --accumulation <a>
+                        ▼
+   auto_forecasts.py: every init time of the last 2 days that is ≥7.5 h (6 h) / ≥9.5 h (24 h) old
+     and not done yet → run_forecast.py --accumulation <a> --date <d> --time <HHMM> --delete_forecasts Y
+                        │
+                        ▼
+   run_forecast.py: 1. IFS file: use it if already in the mounted IFS folder, else download it
+                       (IFS_SOURCES: Oxford → megacorr.dynu.net → ICPAC data portal)
+                    2. cGAN: forecast_date.py / forecast_date_MW.py, 1000 members
+                    3. histograms: forecast2histogram_lowRAM.py (6 h) / forecast2histogram_7d_lowRAM.py (24 h)
+                    4. ELR predictions (24 h, from lead 1); 5. delete the raw ensemble
+                        │
+                        ▼
+gs://cgan-cloud-run/interface/<dataset>/counts_*/…, ELR_predictions/…   (mounted read-only by
+                        │                                                   the data portal)
+                        ▼
+frontend: cgan-v3-data-portal (nginx, SEWAA-forecasts interface/), https://cgan.icpac.net/
+```
+
+## 2. Code and deployment
+
+| | |
+|---|---|
+| Repository | https://github.com/icpac-igad/SEWAA-forecasts (fork of `Fenwick-Cooper/SEWAA-forecasts`). `main` @ `4fc67ef`; other branch `boundaries-fix-and-speedup`; no open PRs or issues; no GitHub Actions |
+| Build and deploy | **Cloud Build**, `cloudbuild.yaml`. Builds two images into Artifact Registry `${_AR_DEPLOY_REGION}-docker.pkg.dev/${PROJECT_ID}/cloud-run-source-deploy/`: `cgan-v3:${BUILD_ID}` (the jobs) and `cgan-v3-data-portal:${BUILD_ID}` (nginx frontend/portal). Deploys the four jobs and the portal service |
+| Region and project | `_AR_DEPLOY_REGION` (default **europe-west1**), project **`sewaa-416306`** |
+| Data bucket | `_FORECAST_DATA_BUCKET: cgan-cloud-run` (europe-west1), mounted with Cloud Storage FUSE |
+| Container | `Dockerfile`: `CGAN_DATA_MOUNTED=1`, so `run_forecast.py` uses the in-repo paths that the bucket folders are mounted over (`{6,24}h_accumulations/IFS_forecast_data`, `…/cGAN_forecasts`, `interface/data`) instead of `${STORE}` |
+| Logging | `CLOUD_LOGGING_ONLY` |
+| Other ways to run it | `docker-compose.yml`, with the same folder layout under `${STORE:-./store}`; `start_forecasting.py` polls in one long-running container. Cloud Run uses `auto_forecasts.py` |
+
+## 3. Cloud Run jobs and their schedule
+
+| Job | Command (`--command=python --args=…`) | CPU / memory | Task timeout | Env |
+|---|---|---|---|---|
+| `cgan-jobs-imerg-6h` | `auto_forecasts.py --dataset imerg --accumulation 6h` | 4 / 16 GiB | 14,400 s (4 h) | `CGAN_DATASET=imerg`, `CGAN_LOCK_BUCKET=cgan-cloud-run` |
+| `cgan-jobs-imerg-24h` | `auto_forecasts.py --dataset imerg --accumulation 24h` | 4 / 8 GiB | 4 h | `CGAN_DATASET=imerg`, … |
+| `cgan-jobs-chirps-24h` | `auto_forecasts.py --dataset chirps --accumulation 24h` | 4 / 8 GiB | 4 h | `CGAN_DATASET=chirps`, … |
+| `cgan-jobs-rfe-24h` | `auto_forecasts.py --dataset rfe --accumulation 24h` | 4 / 8 GiB | 4 h | `CGAN_DATASET=rfe`, … |
+| service `cgan-v3-data-portal` | nginx (`configs/nginx.conf`, `40-web-proxy.sh`) | 1 / 512 MiB | — | serves `interface/` and the data |
+
+**Cloud Scheduler** (`deploy/setup-cloud-scheduler.sh`):
+- One HTTP trigger per job, `cgan-jobs-<channel>-trigger`, with schedule **`*/30 * * * *`** (every 30 min). It calls the Cloud Run Jobs API `…/jobs/<job>:run` as the service account `${SCHEDULER_SA}`, which has `roles/run.invoker`.
+- The script also removes the per-init-time IMERG 6 h jobs of an earlier layout, `cgan-jobs-imerg-6h-{00z,06z,12z,18z}`.
+
+**`auto_forecasts.py`, one execution:**
+- It goes back **`days_to_check=2`** days.
+- **Run times:** 6 h at `0000 0600 1200 1800`; 24 h at `0000`.
+- **When it asks for a run:** only once the run is older than **`IFS_AVAILABLE_AFTER`**, 7 h 30 min (6 h) or 9 h 30 min (24 h). Earlier, every mirror would answer 404.
+- For each due run it calls `run_forecast.py`.
+- **Locks:** a lock object `gs://cgan-cloud-run/locks/<channel>.lock` (`job_lock.py`) keeps two executions of one channel from overlapping; a held lock is skipped, not failed.
+- **No input:** if no source has the IFS file, `run_forecast.py` exits with an error and the next tick tries again. After 2 days the run leaves the window, and its forecast is never made.
+
+## 4. What `run_forecast.py` does for one run
+
+1. **Input.** `download_ifs_data()` looks in the mounted IFS folder first. If `IFS_<date>_<HH>Z.nc` is **already there and opens with xarray** (`is_valid_netcdf`), it is used as it is. Otherwise it is downloaded from `IFS_SOURCES` in order:
+   1. **Oxford** `https://rain.physics.ox.ac.uk/ICPAC/operational/{accum}h_accumulations/IFS_forecast_data/{year}/{fname}`;
+   2. `http://megacorr.dynu.net/ICPAC/SEWAA_forecasts/{accum}h_accumulations/IFS_forecast_data/{year}/{fname}`;
+   3. ICPAC data portal `https://icpac-data-portal-8979869085.europe-west1.run.app/cgan-data/{accum}h_accumulations/{year}/{fname}`. This returns 404 after 20261025; it seems to serve the bucket's pre-2026-10-26 folders.
+
+   The download uses curl with resume, into `<file>.<host>-<pid>.part` and then `os.replace`. A lock prevents duplicate downloads across jobs.
+2. **Climatology** (CHIRPS, RFE). `climatology-datasets/<file>` is fetched through the data-portal URL if it is missing.
+3. **cGAN inference** with 1000 members (§5). The raw ensemble goes into the mounted `cGAN_forecasts/` folder.
+4. **Histograms.** `forecast2histogram_lowRAM.py` (6 h) or `forecast2histogram_7d_lowRAM.py` (24 h) write the counts files the frontend reads. These hold 25 bins on a log scale, 0.042 … 15 mm/h; the bin below 0.042 is not stored.
+5. **ELR.** For 24 h, from the lead-1 raw forecast (`ELR_LEAD_IDX = 1`): `interface/<dataset>/ELR_predictions/24h_accumulations/<Ethiopia|Kenya|Rwanda>/…`.
+6. **Clean-up** (`--delete_forecasts Y`). The raw ensemble is deleted once the counts and ELR outputs exist. A run whose counts already exist is skipped.
+
+## 5. The models: one per channel
+
+| Channel | Inference script (from the repo root) | Model folder @ checkpoint | Field set (`dataset_config.py`) | Input channels | Windows / leads |
+|---|---|---|---|---|---|
+| **IMERG 6 h** | `6h_accumulations/cGAN/dsrnngan/forecast_date.py <date> <hour>` (`forecast.yaml`: `ensemble_members: 1000`, `set_seed: False`) | `datasets/imerg/6h/ICPAC-big-ensmeansd` @ **316800** | `6h_default`: 14 fields incl. `cape` | 56 (mean/sd at start and end of the window) | +30/36/42/48 h, 6 h each |
+| **IMERG 24 h** | `24h_accumulations/cGAN/dsrnngan/forecast_date.py <lead> <date>`, run 7 times; `CGAN_FIELD_SET=imerg_24h` | `datasets/imerg/24h/logs_1` @ **203776** (day 0), `logs_5` @ **163840** (day 1), `logs_17` @ **115200** (days 2–6) | `imerg_24h`: 13 fields (no `cape`) | 26 | 7 days from +6 h |
+| **CHIRPS 24 h** | `24h_accumulations/cGAN/dsrnngan/forecast_date_MW.py datasets/chirps/24h/forecast_operational.yaml <date> --lead k` (`ensemble_members: 1000`); `CGAN_FIELD_SET=run07` | `datasets/chirps/24h/logs_CHIRPS_run07` @ **204800** | `run07`: CHIRPS climatology as the 1st field + 13 IFS fields | 28 | 7 days |
+| **RFE2 24 h** | `forecast_date_MW.py datasets/rfe/24h/forecast_operational.yaml <date> --lead k`; `CGAN_FIELD_SET=run11` | `datasets/rfe/24h/logs_RFE2_run13` @ **160768** | `run11`: 13 IFS fields + RFE climatology mean and sd | 28 | 7 days |
+
+- **Shared constants:** `datasets/shared/` (`elev.nc`, `lsm.nc`).
+- **Normalisation:** each model's own `FCSTNorm2018.pkl` (`datasets/imerg/6h/`, `datasets/imerg/24h/`, `datasets/chirps/24h/`, `datasets/rfe/24h/`).
+- **Inputs:** IMERG 6 h reads the 6 h IFS file. All three 24 h channels read the same 24 h IFS file.
+- **The generator** is `dsrnngan` (`models.py`, `blocks.py`, `layers.py`, `noise.py`). The IMERG 6 h code is identical to `jaysnm/ensemble-cgan` Jurre_brishti, vendored here in `vendor/ensemble_cgan/`.
+
+## 6. Bucket mounts per job (`cloudbuild.yaml`, `--add-volume … type=cloud-storage, bucket=cgan-cloud-run, only-dir=…`)
+
+| Job | `gs://cgan-cloud-run/…` | Mounted at |
+|---|---|---|
+| imerg-6h | `forecasts/IFS_6h_forecast_data` | `/opt/cgan/6h_accumulations/IFS_forecast_data` |
+| | `forecasts/imerg/6h/cGAN_forecasts` | `/opt/cgan/6h_accumulations/cGAN_forecasts` |
+| | `interface/imerg` | `/opt/cgan/interface/data` |
+| imerg-24h | `forecasts/IFS_24h_forecast_data` | `/opt/cgan/24h_accumulations/IFS_forecast_data` |
+| | `forecasts/imerg/24h/cGAN_forecasts` | `/opt/cgan/24h_accumulations/cGAN_forecasts` |
+| | `interface/imerg` | `/opt/cgan/interface/data` |
+| chirps-24h | `forecasts/IFS_24h_forecast_data` (shared) | `/opt/cgan/24h_accumulations/IFS_forecast_data` |
+| | `forecasts/chirps/24h/cGAN_forecasts` | `/opt/cgan/24h_accumulations/cGAN_forecasts` |
+| | `interface/chirps` | `/opt/cgan/interface/data` |
+| rfe-24h | `forecasts/IFS_24h_forecast_data` (shared) | `/opt/cgan/24h_accumulations/IFS_forecast_data` |
+| | `forecasts/rfe/24h/cGAN_forecasts` | `/opt/cgan/24h_accumulations/cGAN_forecasts` |
+| | `interface/rfe` | `/opt/cgan/interface/data` |
+| data portal (service) | `interface/imerg`, `interface/rfe`, `interface/chirps` (read-only, implicit dirs) | `/opt/interface/counts`, `/opt/interface/rfe-counts`, `/opt/interface/chirps-counts` |
+
+The bucket's layout:
+
+```
+gs://cgan-cloud-run/                                   (project sewaa-416306, europe-west1)
+├── forecasts/
+│   ├── IFS_6h_forecast_data/IFS_<YYYYMMDD>_<HH>Z.nc    input, 00/06/12/18z, ~49 MB; 2,525 files since 20250101
+│   ├── IFS_24h_forecast_data/IFS_<YYYYMMDD>_00Z.nc     input, 00z, ~302 MB; 537 files since 20250101
+│   ├── imerg/6h/cGAN_forecasts/GAN_<date>_<HH>Z.nc     raw 1000-member output, deleted after the counts
+│   ├── imerg/24h/cGAN_forecasts/GAN_<date>_00Z_v<0..6>.nc
+│   ├── chirps/24h/cGAN_forecasts/…    rfe/24h/cGAN_forecasts/…
+│   └── imerg/{6h,24h}/IFS_forecast_data/               old input folder (20261013–1026), not used
+├── interface/                                          frontend data
+│   ├── imerg/counts_6h/<year>/counts_<date>_<HH>_<30|36|42|48>h.nc
+│   ├── imerg/counts_24h/<year>/counts_<date>_00_<6|30|…|150>h.nc
+│   ├── imerg/ELR_predictions/24h_accumulations/<country>/…     imerg/staticELR_climate/…
+│   ├── chirps/{counts_24h,ELR_predictions}/…   rfe/{counts_24h,ELR_predictions}/…
+│   └── <dataset>/counts_*/available_dates.json         the frontend's date index
+├── climatology-datasets/                               e.g. RFE_climatology_meansd_doy.nc
+├── locks/<channel>.lock                                job locks
+└── 6h_IFS_forecasts/, 24h_IFS_forecasts/               inputs before the 2026-10-26 layout (to 20261025)
+```
+
+## 7. Gaps observed, 20261020 – 20261122
+
+| Run | What happened | Frontend |
+|---|---|---|
+| 20261103 12z, 6 h | Oxford 404, no input in the bucket | **no forecast** |
+| 20261116 12z and 18z, 6 h | Oxford 404, no input | **no forecast** |
+| 20261106 00z, 24 h | Oxford 404; the input in the bucket was not kept | forecast present |
+| **20261121 06z onward** | **Oxford has published nothing since 20261121 00z** (404 at 03:22 UTC on 2026-11-22 for 21 06z, 12z, 18z and 22 00z). The last operational inputs are 20261121 00z: 6 h at 08:01, 24 h at 10:30 | no 6 h forecast since 20261121 00z |
+
+All three mirrors return 404 for these files (checked 2026-11-22: Oxford, megacorr.dynu.net, the ICPAC data portal). So the fallback chain gives no protection when Oxford misses a run. The 20261106 24 h input is missing from all of them today, yet its frontend product exists, so it must have been available somewhere at the time.
+
+## 8. Where the open-data files fit
+
+`daily_sewaa.sh` makes the same two files from the ECMWF open data ([README.md](README.md) §11, [RUNBOOK_20261116.md](RUNBOOK_20261116.md)). It uploads them to `gs://sewaa-cgan-input-0p1-open-data/{6,24}h_accumulations/IFS_forecast_data/<year>/`, in Oxford's layout. The 6 h file is ready ~10.5 h after init, the 24 h file ~12.3 h. Measured against the operational files:
+- **Inputs:** 145 pairs agree within ~2% of each field's spread.
+- **Forecasts:** SEWAA's own cGAN gives the same forecasts from both, with ensemble-mean correlation ≥ 0.9993 at all four run times, and the same agreement with the frontend product.
+
+There are two ways in, and neither is active yet:
+
+| | How | Status |
+|---|---|---|
+| **Backup copy** (`oper_fill.py`, `daily_sewaa.sh OPER_FILL=1`) | Server-side copy into `gs://cgan-cloud-run/forecasts/IFS_{6,24}h_forecast_data/` **only into an empty slot** (`if_generation_match=0`); step 1 above then uses it. No code change | Code ready. Writing to `cgan-cloud-run` needs the operators' agreement, and this session's permission rules blocked it |
+| **New source** (`sewaa-forecasts-pr/`) | One more `IFS_SOURCES` entry, `https://storage.googleapis.com/sewaa-cgan-input-0p1-open-data/…`, first or after Oxford | Patch built against `4fc67ef`. Needs public read on that bucket (`allUsers` → `roles/storage.objectViewer`) |
+
+Either one would have given forecasts for every gap in §7. During the current Oxford outage, the inputs for 20261119 00z onward are in our bucket (made on 2026-11-22). The jobs look back only 2 days, so a run filled after that would need `auto_forecasts.py --start_date`.
