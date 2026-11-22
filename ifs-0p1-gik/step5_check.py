@@ -109,7 +109,10 @@ def main():
         if f in C.ACCUMULATED:
             if steps[0] == 0 and abs(means[0]) > 0:
                 bad.append(f"{f} not 0 at step 0")
-            if np.any(np.diff(means) < -1e-6 * max(1.0, abs(means[-1]))):
+            # 1e-3, not 0: at night the true increment is 0 and GRIB packing noise of one
+            # quantum (ssr: 2**16 J m-2 at ~1.8e7, at 25% of points; 20261121 18z, +48->54 h)
+            # lowers the mean by ~1e-3 of the value. A reset or misordered step is far larger.
+            if np.any(np.diff(means) < -1e-3 * max(1.0, abs(means[-1]))):
                 bad.append(f"{f} decreases with lead time")
             line += "  (accumulated)"
         print(line)
