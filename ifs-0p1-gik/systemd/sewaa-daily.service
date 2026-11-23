@@ -25,6 +25,6 @@ Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
 # made but not uploaded and nothing is deleted.
 EnvironmentFile=-/srv/state/ifs0p1/sewaa-daily.env
 ExecStart=/bin/bash -c 'exec /home/ubuntu/cGAN_tutorial/ifs-0p1-gik/daily_sewaa.sh >> /srv/state/ifs0p1/daily-sewaa.log 2>&1'
-# the script waits up to 10 h for ECMWF, then ~10 min of work
-TimeoutStartSec=11h
+# AUTO mode does not wait: one firing is a few minutes of work, or nothing to do
+TimeoutStartSec=3h
 Nice=5

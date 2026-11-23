@@ -1,10 +1,13 @@
-# Fires daily at 13:30 UTC, shortly before ECMWF usually finishes publishing the 0.1 deg 00z
-# run; daily_sewaa.sh waits for it if it is late. Persistent: a missed run happens at boot.
+# Fires every hour (at :15). daily_sewaa.sh with no arguments looks back 48 h: it makes each
+# product of each run (6 h at 00/06/12/18z, 24 h at 00z) as soon as ECMWF has published the
+# step it needs, skips what is already in the bucket, and leaves the rest for the next firing.
+# Usual times a file is made (UTC): 00z 6h ~11:15, 00z 24h ~12:15, 06z ~16:15, 12z ~23:15,
+# 18z ~04:15 the next day. Persistent: a firing missed while the machine was off runs at boot.
 [Unit]
-Description=Daily SEWAA IFS mirror (daily_sewaa.sh)
+Description=SEWAA IFS files from the ECMWF open data, hourly (daily_sewaa.sh AUTO)
 
 [Timer]
-OnCalendar=*-*-* 13:30:00 UTC
+OnCalendar=*-*-* *:15:00 UTC
 Persistent=true
 RandomizedDelaySec=60
 

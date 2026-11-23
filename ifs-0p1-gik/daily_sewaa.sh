@@ -124,7 +124,19 @@ upload() {   # <date> <HH> <folder 6h|7d> <accum 6|24>: one NetCDF to the bucket
   fi
 }
 
-CYCLES=("$@"); [ ${#CYCLES[@]} = 0 ] && CYCLES=("$(date -u +%Y%m%d)00")
+# No arguments = AUTO: every run of the last LOOKBACK_H (48) h, oldest first. A product
+# already in the bucket is skipped, one ECMWF has not yet published is left for the next
+# firing (no wait, not a failure), the rest are made. For a timer firing every hour.
+AUTO=0
+CYCLES=("$@")
+if [ ${#CYCLES[@]} = 0 ]; then
+  AUTO=1
+  now=$(date -u +%s)
+  for ((t = now - ${LOOKBACK_H:-48} * 3600; t <= now; t += 21600)); do
+    CYCLES+=("$(date -u -d "@$(( t / 21600 * 21600 ))" +%Y%m%d%H)")
+  done
+  echo "AUTO: runs ${CYCLES[0]} .. ${CYCLES[-1]}"
+fi
 [ -z "${GCS_BUCKET:-}" ] && [ "${UPLOAD_SC:-0}" != 1 ] && \
   echo "(no GCS_BUCKET: the files are made but not uploaded, and nothing is deleted)"
 rc=0
@@ -141,6 +153,7 @@ for c in "${CYCLES[@]}"; do
     if [ "${UPLOAD_ONLY:-0}" != 1 ]; then
       n=0
       until published "$d" "$h" "$st"; do
+        [ $AUTO = 1 ] && { echo "    $d ${h}z $prod: +${st} h not published yet; next firing"; continue 3; }
         [ $n -ge $(( ${WAIT_H:-10} * 12 )) ] && { echo "!!!! $d ${h}z +${st} h not published after ${WAIT_H:-10} h"; rc=1; continue 3; }
         [ $n = 0 ] && echo "#### waiting for $d ${h}z +${st} h (.index and .grib2 on GCS)  $(date -u +%FT%TZ)"
         n=$((n + 1)); sleep 300
