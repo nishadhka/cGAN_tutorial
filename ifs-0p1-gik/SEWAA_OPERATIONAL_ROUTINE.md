@@ -164,3 +164,35 @@ There are two ways in, and neither is active yet:
 | **New source** (`sewaa-forecasts-pr/`) | One more `IFS_SOURCES` entry, `https://storage.googleapis.com/sewaa-cgan-input-0p1-open-data/…`, first or after Oxford | Patch built against `4fc67ef`. Needs public read on that bucket (`allUsers` → `roles/storage.objectViewer`) |
 
 Either one would have given forecasts for every gap in §7. During the current Oxford outage, the inputs for 20261119 00z onward are in our bucket (made on 2026-11-22). The jobs look back only 2 days, so a run filled after that would need `auto_forecasts.py --start_date`.
+
+---
+
+## 9. Team note: the open-data backup feed, live since 2026-11-23
+
+**In one paragraph.** Since 2026-11-23, a machine at ICPAC (`jupyterhub-gateway2`, user `ubuntu`) makes SEWAA's IFS input files from the free ECMWF open data. Every hour it puts any file SEWAA does not already have straight into SEWAA's operational bucket, `gs://cgan-cloud-run/forecasts/IFS_{6,24}h_forecast_data/`. No SEWAA code is changed. The Cloud Run jobs already use any `IFS_<date>_<HH>Z.nc` they find in that folder, and download from Oxford only if it is missing. So **the first file to arrive is the one used.** Normally that is Oxford's (~9 h after init for 6 h, ~11 h for 24 h, against ~10.5 h and ~12.3 h for ours), and ours is not made. When Oxford misses a run, as during its outage from 20261121 06z, ours fills the slot, and the next 30-minute job tick makes the forecast. Ours is never written over Oxford's file. Our files give the same cGAN forecast as Oxford's: ensemble-mean correlation ≥ 0.9993 at all four run times ([verification](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/runs/2026-11-20-verification-10-cases.md), [intercomparison](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/runs/2026-11-20-operational-vs-gik-intercomparison.md)).
+
+**How it works, in five points:**
+1. **Schedule.** The systemd timer [`systemd/sewaa-daily.timer`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/systemd/sewaa-daily.timer) fires every hour at :15 UTC and starts [`systemd/sewaa-daily.service`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/systemd/sewaa-daily.service). Both are installed in `/etc/systemd/system/` and enabled, so the service runs without anyone logged in and catches up after a reboot. Its settings are in `/srv/state/ifs0p1/sewaa-daily.env` (mode 600): `GCS_BUCKET=cgan-cloud-run`, `GCS_PATH=forecasts/IFS_{accum}h_forecast_data`, `GCS_IF_ABSENT=1`, and the key `~/sewaa-coiled-data.json`.
+2. **Driver.** [`daily_sewaa.sh`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/daily_sewaa.sh), run with no arguments, goes through the runs of the last 48 h: 6 h at 00z, 06z, 12z and 18z, and 24 h at 00z.
+   - **Already in `cgan-cloud-run`** (normally Oxford's): skipped.
+   - **ECMWF's step not yet published** (+54 h for 6 h, +174 h for 24 h): left for the next firing.
+   - **Otherwise:** it calls [`run_local.sh`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/run_local.sh) for that product.
+   - A lock (`flock`) keeps firings from overlapping.
+3. **Making the file** ([`run_local.sh`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/run_local.sh), 2–4 min for 6 h, ~12 min for 24 h):
+   - [`step1_build_virtual.py`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/step1_build_virtual.py) `--max-step`: a virtual Icechunk store from the GRIB `.index` files;
+   - [`step4_realize.py`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/step4_realize.py) with [`cgan_dag.py`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/cgan_dag.py): one HTTP range read of each message's East Africa prefix, 14 fields × 51 members, decoded with libaec;
+   - [`step5_check.py`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/step5_check.py): bit-exact against whole messages, and sanity checks;
+   - [`step6_sewaa_netcdf.py`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/step6_sewaa_netcdf.py): ensemble mean and sample sd on the native 0.1° grid, then the 384 × 352 frame. It also writes the attributes: ECMWF open data acknowledgement (CC BY 4.0), `institution` ICPAC, `project` SEWAA, ACRIFI, and the method;
+   - [`step7_infer.py`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/step7_infer.py) `--dry-run`: checks the network inputs.
+
+   The settings are all in [`config.py`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/config.py).
+4. **The race, settled by GCS.** [`upload_files.py`](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/upload_files.py) `--if-absent` uploads create-only (`if_generation_match=0`) and tags the object `source=ecmwf-open-data-gik`, `code=cGAN_tutorial@<commit>`. If Oxford's file arrives first, even while ours is being made, our upload is refused (`PRESENT`) and Oxford's stays. This was tested on 20261120 06z: same generation, size and MD5. If ours arrives first, SEWAA's `run_forecast.py` finds a valid file and does not download Oxford's. Either way SEWAA gets one file per slot, from whichever source was ready first.
+5. **Checking, and telling the files apart.**
+   - **Timer:** `systemctl list-timers sewaa-daily.timer`.
+   - **Firings:** `journalctl -u sewaa-daily` and `/srv/state/ifs0p1/daily-sewaa.log`.
+   - **Telling them apart:** ours has the object metadata `source=ecmwf-open-data-gik` and the NetCDF attribute `cgan_product`; Oxford's has neither.
+   - **Day-to-day operation:** [RUNBOOK_20261116.md](https://github.com/icpac-igad/cGAN_tutorial/blob/main/ifs-0p1-gik/RUNBOOK_20261116.md).
+   - **Back to Oxford only:** `sudo systemctl disable --now sewaa-daily.timer`.
+   - **Copies made before 2026-11-23** are in `gs://sewaa-cgan-input-0p1-open-data`, kept and no longer updated.
+
+(The links work once `main` is pushed to icpac-igad/cGAN_tutorial.)
