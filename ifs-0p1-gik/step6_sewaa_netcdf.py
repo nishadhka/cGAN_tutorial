@@ -79,7 +79,8 @@ def provenance_attrs(product, init_stamp):
     acc = "6 h" if product == "jurre-6h" else "24 h (7 days)"
     return {
         "title": f"ECMWF IFS ENS 0.1 deg ensemble mean and sd over East Africa, SEWAA cGAN {acc} input",
-        "institution": "ICPAC (IGAD Climate Prediction and Applications Centre), E4DRR project",
+        "institution": "ICPAC (IGAD Climate Prediction and Applications Centre)",
+        "project": "SEWAA, ACRIFI",
         "source": ("ECMWF IFS ensemble (ENS) forecasts at 0.1 deg from the ECMWF open data programme: "
                    "s3://ecmwf-forecasts (AWS) and gs://ecmwf-open-data (Google Cloud), "
                    f"control + 50 perturbed members, initialised {init_stamp} UTC"),
