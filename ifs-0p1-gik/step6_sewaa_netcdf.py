@@ -65,6 +65,43 @@ from step6_make_cgan_netcdf import TF_LAT, TF_LON, UNITS, tf_frame_index, to_tf_
 import numpy as np  # noqa: E402
 import warnings     # noqa: E402
 
+
+def provenance_attrs(product, init_stamp):
+    """CF-style global attributes: source, acknowledgement (ECMWF open data, CC BY 4.0),
+    method (grib-index-kerchunk), references, history. Also used by stamp_attrs.py."""
+    import datetime
+    import subprocess
+    try:
+        code = subprocess.run(["git", "-C", HERE, "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True).stdout.strip() or "unknown"
+    except OSError:
+        code = "unknown"
+    acc = "6 h" if product == "jurre-6h" else "24 h (7 days)"
+    return {
+        "title": f"ECMWF IFS ENS 0.1 deg ensemble mean and sd over East Africa, SEWAA cGAN {acc} input",
+        "institution": "ICPAC (IGAD Climate Prediction and Applications Centre), E4DRR project",
+        "source": ("ECMWF IFS ensemble (ENS) forecasts at 0.1 deg from the ECMWF open data programme: "
+                   "s3://ecmwf-forecasts (AWS) and gs://ecmwf-open-data (Google Cloud), "
+                   f"control + 50 perturbed members, initialised {init_stamp} UTC"),
+        "acknowledgement": ("Contains ECMWF open data. Source: www.ecmwf.int. ECMWF open data are "
+                            "published under the Creative Commons Attribution 4.0 International "
+                            "licence (CC BY 4.0); ECMWF accepts no liability for this derived product."),
+        "license": "CC BY 4.0 (derived from ECMWF open data, https://creativecommons.org/licenses/by/4.0/)",
+        "method": ("grib-index-kerchunk (GIK): a virtual Icechunk store is built from the GRIB2 .index "
+                   "files of the run, with no data copied; for each needed field and member, one HTTP "
+                   "range request reads only the prefix of the GRIB2 message that holds the East Africa "
+                   "rows (CCSDS-packed, decoded with libaec), checked bit-exact against whole messages. "
+                   "Ensemble mean and sample sd (ddof 1) over the 51 members are taken on the native "
+                   "0.1 deg grid, then put on the 384 x 352 cGAN frame (mean of the 4 surrounding "
+                   "points); tp, cp and ssr are 6 h increments."),
+        "references": ("https://github.com/icpac-igad/cGAN_tutorial (ifs-0p1-gik); "
+                       "https://github.com/nishadhka/grib-index-kerchunk; "
+                       "https://www.ecmwf.int/en/forecasts/datasets/open-data"),
+        "Conventions": "CF-1.8",
+        "history": (f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} written by "
+                    f"cGAN_tutorial@{code} ifs-0p1-gik/step6_sewaa_netcdf.py"),
+    }
+
 warnings.filterwarnings("ignore", category=DeprecationWarning, module="netCDF4")
 warnings.filterwarnings("ignore", message="Setting the shape on a NumPy array")
 
@@ -172,6 +209,8 @@ def main():
         r.frame = ("TF cGAN frame 384x352, -13.65..24.65N 19.15..54.25E: mean of the "
                    "4 surrounding 0.1 deg points")
         r.workflow = "cGAN_tutorial/ifs-0p1-gik step6_sewaa_netcdf.py (vendor/PROVENANCE.md)"
+        for k, v in provenance_attrs(p, stamp).items():
+            r.setncattr(k, v)
         r.createDimension("time", 1)
         r.createDimension("valid_time", len(steps))
         r.createDimension("latitude", len(TF_LAT))
