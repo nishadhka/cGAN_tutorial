@@ -57,6 +57,10 @@ SOURCE_COOP=${SOURCE_COOP:-$(command -v source-coop || echo "$HOME/.local/bin/so
 OUT=${OUTDIR:-$D/nc}
 ROOT=${IFS0P1_LOCAL_ROOT:-$HOME/icechunk-local}
 G=https://storage.googleapis.com/ecmwf-open-data
+S=https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com
+# Which mirror: auto (default) = AWS first, GCS when AWS throttles or fails (checked again
+# every firing); gcs / aws = that mirror only. AWS is ~40 min ahead (+174 h ~2 h).
+export ECMWF_SOURCE=${ECMWF_SOURCE:-auto}
 TAG=$($PY -c "import sys; sys.path.insert(0, '$D'); import config; print(config.BOX_TAG)")
 export PY OUTDIR=$OUT IFS0P1_LOCAL_ROOT=$ROOT BUILD_VD=1
 mkdir -p "$ROOT"
@@ -91,8 +95,16 @@ EOF
   fi
 }
 
-published() {   # <date> <HH> <step>: the four .index and .grib2 files of that step are on GCS
-  local d=$1 h=$2 st=$3 s x
+published() {   # <date> <HH> <step>: the four .index and .grib2 files of that step are on a mirror
+  local b
+  for b in $(case $ECMWF_SOURCE in gcs) echo $G ;; aws) echo $S ;; *) echo $S $G ;; esac); do
+    on_mirror "$b" "$@" && { echo "    +$3 h published on ${b#https://}"; return 0; }
+  done
+  return 1
+}
+
+on_mirror() {   # <base URL> <date> <HH> <step>
+  local G=$1 d=$2 h=$3 st=$4 s x
   for s in enfo/${d}${h}0000-${st}h-enfo-ef-pl enfo/${d}${h}0000-${st}h-enfo-ef-sfc \
            oper/${d}${h}0000-${st}h-oper-fc-pl oper/${d}${h}0000-${st}h-oper-fc-sfc; do
     for x in index grib2; do
@@ -173,7 +185,7 @@ for c in "${CYCLES[@]}"; do
       until published "$d" "$h" "$st"; do
         [ $AUTO = 1 ] && { echo "    $d ${h}z $prod: +${st} h not published yet; next firing"; continue 3; }
         [ $n -ge $(( ${WAIT_H:-10} * 12 )) ] && { echo "!!!! $d ${h}z +${st} h not published after ${WAIT_H:-10} h"; rc=1; continue 3; }
-        [ $n = 0 ] && echo "#### waiting for $d ${h}z +${st} h (.index and .grib2 on GCS)  $(date -u +%FT%TZ)"
+        [ $n = 0 ] && echo "#### waiting for $d ${h}z +${st} h (.index and .grib2 on AWS or GCS)  $(date -u +%FT%TZ)"
         n=$((n + 1)); sleep 300
       done
       PRODUCTS=$prod MAX_STEP=$st bash "$D/run_local.sh" "$d$h" \

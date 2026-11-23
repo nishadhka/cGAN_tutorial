@@ -51,6 +51,7 @@ the same refs (`--parity-pars` proves it against a date's stage-1 pars):
 """
 import argparse
 import json
+import os
 import random
 import sys
 import time as _time
@@ -71,6 +72,10 @@ from gribberish.zarr.codec import GribberishCodec  # noqa: E402
 S3_PREFIX = "s3://ecmwf-forecasts/"
 GCS_PREFIX = "gs://ecmwf-open-data/"
 GCS_HTTP = "https://storage.googleapis.com/ecmwf-open-data/"
+AWS_HTTP = "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/"
+# ECMWF_SOURCE (daily_sewaa.sh): auto (default) = AWS first, GCS when AWS fails or
+# throttles; gcs / aws = that mirror only. AWS has each step ~40 min (+174 h ~2 h)
+# before GCS (SEWAA_OPERATIONAL_ROUTINE.md §10). Same bytes on both.
 GCS_FIRST_DATE = "20230712"
 STREAM_PATH = {"0p4": "0p4-beta", "49r1": "ifs/0p25", "50r1": "ifs/0p25",
                "0p1": "ifs/0p1"}
@@ -89,6 +94,19 @@ def get(url, rng=None, tries=6):
         except Exception as e:
             err = e
             _time.sleep(2 ** i)
+    raise err
+
+
+def get_ecmwf(key, rng=None):
+    """GET one ECMWF open-data object (key below the bucket) from the ECMWF_SOURCE mirrors."""
+    src = os.environ.get("ECMWF_SOURCE", "auto")
+    bases = {"gcs": [GCS_HTTP], "aws": [AWS_HTTP]}.get(src, [AWS_HTTP, GCS_HTTP])
+    err = None
+    for base in bases:
+        try:
+            return get(base + key, rng, tries=3 if len(bases) > 1 else 6)
+        except Exception as e:                                # noqa: BLE001
+            err = e
     raise err
 
 
@@ -116,7 +134,7 @@ def index_refs(era, date, run, control_stream, threads=8, max_step=None):
     def fetch(job):
         h, stream, part = job
         key = grib_key(era, date, run, h, stream, part)
-        return h, stream, key, get(GCS_HTTP + key + ".index").decode()
+        return h, stream, key, get_ecmwf(key + ".index").decode()
 
     rows = []
     with ThreadPoolExecutor(threads) as ex:
@@ -298,7 +316,7 @@ def verify(storage, era_name, run, date, refs, n, seed):
         tag = f"{r['var']}{int(r.level) if is_pl else ''} m{int(r.number)} s{r.step_h}"
         try:
             got = np.asarray(a[idx])
-            raw = get(GCS_HTTP + r.url[len(GCS_PREFIX):], (int(r.offset), int(r.length)))
+            raw = get_ecmwf(r.url[len(GCS_PREFIX):], (int(r.offset), int(r.length)))
             want = np.asarray(gribberish.parse_grib_message(raw, 0).data(),
                               dtype="float32").reshape(got.shape)
             same = np.array_equal(got, want, equal_nan=True)

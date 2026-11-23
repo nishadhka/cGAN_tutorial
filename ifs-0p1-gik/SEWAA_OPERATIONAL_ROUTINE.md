@@ -195,4 +195,53 @@ Either one would have given forecasts for every gap in §7. During the current O
    - **Back to Oxford only:** `sudo systemctl disable --now sewaa-daily.timer`.
    - **Copies made before 2026-11-23** are in `gs://sewaa-cgan-input-0p1-open-data`, kept and no longer updated.
 
+## 10. Which mirror: AWS first, GCS when AWS throttles (2026-11-23)
+
+**Why.** On 20261123 the 00z 6h file was made at 11:15, not 10:15. ECMWF had published +54 h on AWS (`s3://ecmwf-forecasts`) by 09:44, but the copy on GCS (`gs://ecmwf-open-data`) was only complete at 10:35. At that point the pipeline checked and read the `.index` files only on GCS. Measured with [`runs/ifs_mirror_lag.sh`](runs/ifs_mirror_lag.sh), GCS is behind AWS on **every** run, not only that day. The table gives the time each mirror had all eight files (`.index` and `.grib2` of enfo/oper, pl/sfc) of the last step needed, for 20261119–20261123:
+
+| Run (last step) | AWS complete | GCS complete | GCS behind by |
+|---|---|---|---|
+| 00z 6h (+54 h) | 09:43–09:45 | 10:25–10:36 | 41–51 min |
+| 00z 24h (+174 h) | 09:53–09:54 | 11:51–12:04 | 118–131 min |
+| 06z 6h (+54 h) | 15:07–15:09 | 15:40–15:50 | 33–41 min |
+| 12z 6h (+54 h) | 21:44–21:45 | 22:22–22:36 | 38–51 min |
+| 18z 6h (+54 h) | 03:08–03:09 | 03:46–04:01 | 38–51 min |
+
+AWS times vary by only a minute or two from day to day, and GCS follows 35–50 min later (about 2 h for +174 h).
+
+**The switch, `ECMWF_SOURCE`** (in `daily_sewaa.sh`, exported to every step; set it in `/srv/state/ifs0p1/sewaa-daily.env` to override):
+
+| Value | Readiness check | `.index` and data reads |
+|---|---|---|
+| `auto` (default) | ready if all eight files are on AWS, **or else** on GCS | AWS first; GCS on any AWS failure (throttling 503/429, timeout, 404) |
+| `gcs` | GCS only (the behaviour before 2026-11-23) | GCS only |
+| `aws` | AWS only | AWS only |
+
+AWS throttling is the reason `auto` keeps GCS behind it. When AWS refuses or is slow, every request falls through to GCS: the readiness check, the `.index` reads (`step1_build_virtual.get_ecmwf`, `cgan_dag._http`) and the byte-range reads. Each firing starts again from AWS, so a throttled hour does not stick. If AWS throttles and GCS does not have the step yet, the run is not made in that firing; the next firing (one hour later) tries again. That is no later than GCS-only would have been. The log says which mirror the readiness check used (`+54 h published on ecmwf-forecasts.s3...` or `...storage.googleapis.com...`). Tested on 2026-11-23:
+- for 20261123 00z +174 h, which AWS had and GCS did not, `auto` and `aws` found it and read it, and `gcs` did not;
+- with AWS made unreachable, `auto` fell back to GCS in 8 s.
+
+**How the hourly firing moves from 00z to 06z, 12z and 18z.** There is no switch-over and no threshold. Each firing works from the UTC clock:
+1. It lists every run time of the last 48 h, from (now − 48 h) to now, each rounded down to a multiple of 6 h. That makes 9 runs, oldest first. At 11:15 UTC on 2026-11-23, for example, they are 20261121 12z to 20261123 06z.
+2. For each run and product (6h at every run, and 24h at 00z):
+   - **Already in `cgan-cloud-run`:** skipped, which is one size lookup.
+   - **Last step needed (+54 h or +174 h) not on a mirror yet:** "not published yet; next firing", which is eight HEAD requests.
+   - **Otherwise:** made and uploaded.
+
+So a run is made by the first firing after its last step is published, and stays on the list for 48 h in case a firing fails. With the timer at :15 and `auto`, the files are made as follows:
+
+| Run | AWS complete (= run + …) | Made by the firing at (`auto`) | With GCS only |
+|---|---|---|---|
+| 00z 6h | 09:44 (+9 h 44) | 10:15 | 11:15 |
+| 00z 24h | 09:54 (+9 h 54) | 10:15 | 12:15 or 13:15 |
+| 06z 6h | 15:08 (+9 h 08) | 15:15 | 16:15 |
+| 12z 6h | 21:45 (+9 h 45) | 22:15 | 23:15 |
+| 18z 6h | 03:08 (+9 h 08) | 03:15 | 04:15 |
+
+**A minimum age before a run is tried (proposed, not set).** A rule such as "only try runs at least N hours old" would only save the eight HEAD requests that each young run costs per firing, and it would delay every file by however much N is past the publication time:
+- **N = 12 h** would make each 6h file at run + 12 h 15. That is 00z at 12:15 instead of 10:15, and about 2–3 h later on every run.
+- **N = 9 h** is the earliest anything is ever complete (+9 h 08), so it would cost nothing in timing and only quieten the log.
+
+If wanted, add it as `MIN_AGE_H` (default 9) in the AUTO loop of `daily_sewaa.sh`.
+
 (The links work once `main` is pushed to icpac-igad/cGAN_tutorial.)

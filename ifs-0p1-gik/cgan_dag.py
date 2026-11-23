@@ -61,13 +61,15 @@ _STATS = {"msgs": 0, "bytes_fetched": 0, "bytes_full": 0, "gets": 0, "topups": 0
 
 # ── HTTP ────────────────────────────────────────────────────────────────────
 def _http(url, a=None, b=None):
-    """GET (optionally a byte range). A data URL tries AWS, then GCS."""
+    """GET (optionally a byte range). An ECMWF URL (.index or .grib2) tries AWS, then GCS
+    (ECMWF_SOURCE=auto, the default; gcs / aws = that mirror only)."""
     import random
     import urllib.request
     hdr = {} if a is None else {"Range": f"bytes={a}-{b}"}
     urls = [url]
-    if url.startswith(GCS_HTTP) and url.endswith(".grib2"):
-        urls = [AWS_HTTP + url[len(GCS_HTTP):], url]
+    if url.startswith(GCS_HTTP):
+        alt = AWS_HTTP + url[len(GCS_HTTP):]
+        urls = {"gcs": [url], "aws": [alt]}.get(os.environ.get("ECMWF_SOURCE", "auto"), [alt, url])
     delay = 0.5
     for attempt in range(8):
         for u in urls:
