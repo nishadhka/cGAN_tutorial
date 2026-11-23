@@ -148,7 +148,13 @@ for c in "${CYCLES[@]}"; do
     echo "################ $d ${h}z $prod (from +${st} h)  $(date -u +%FT%TZ)"
     if [ "${UPLOAD_ONLY:-0}" != 1 ] && [ "${FORCE:-0}" != 1 ] && [ -n "${GCS_BUCKET:-}" ] \
        && [ -n "$(remote_size "$a" "$d" "$h")" ]; then
-      echo "    $d ${h}z $prod already in gs://$GCS_BUCKET; skipped (FORCE=1 redoes it)"; continue
+      echo "    $d ${h}z $prod already in gs://$GCS_BUCKET; skipped (FORCE=1 redoes it)"
+      # still offer it to SEWAA's operational folder: fills an empty slot, else PRESENT
+      if [ "${OPER_FILL:-0}" = 1 ]; then
+        $PY "$D/oper_fill.py" --src-bucket "$GCS_BUCKET" --src-path "$GCS_PATH" "$d$h:$a" 2>&1 \
+          | grep -E "^(FILLED|PRESENT|NO-SOURCE|ERROR)" | sed 's/^/    oper: /'
+      fi
+      continue
     fi
     if [ "${UPLOAD_ONLY:-0}" != 1 ]; then
       n=0
