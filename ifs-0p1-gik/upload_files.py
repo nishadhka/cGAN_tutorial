@@ -45,8 +45,12 @@ def client(kind, env_file):
                         config=cfg), S.SC_BUCKET
 
 
-def upload_gcs(files, dest, key_file, remove):
-    """gcs:<bucket>/<prefix>: upload, then compare the object's size with the file."""
+def upload_gcs(files, dest, key_file, remove, if_absent=False, metadata=None):
+    """gcs:<bucket>/<prefix>: upload, then compare the object's size with the file.
+
+    if_absent: create only (if_generation_match=0). An object already there (e.g. Oxford's
+    file in SEWAA's operational folder) is left as it is: PRESENT, not an error."""
+    from google.api_core import exceptions as E
     from google.cloud import storage
     bucket_name, _, prefix = dest.partition("/")
     key_file = key_file or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
@@ -56,7 +60,14 @@ def upload_gcs(files, dest, key_file, remove):
     for f in files:
         name = f"{prefix.strip('/')}/{os.path.basename(f)}" if prefix else os.path.basename(f)
         blob = bucket.blob(name, chunk_size=64 << 20)          # resumable, 64 MiB parts
-        blob.upload_from_filename(f, content_type="application/x-netcdf", timeout=1800)
+        if metadata:
+            blob.metadata = metadata
+        try:
+            blob.upload_from_filename(f, content_type="application/x-netcdf", timeout=1800,
+                                      if_generation_match=0 if if_absent else None)
+        except E.PreconditionFailed:
+            print(f"PRESENT gcs:{bucket_name}/{name}  already there; not replaced")
+            continue
         blob.reload()
         ok = blob.size == os.path.getsize(f)
         print(f"gcs:{bucket_name}/{name}  {blob.size / 1e9:.2f} GB  {'ok' if ok else 'SIZE MISMATCH'}")
@@ -75,10 +86,14 @@ def main():
     ap.add_argument("--env", default=None,
                     help="ceph: AK/SK file; gcs: service-account key .json")
     ap.add_argument("--remove", action="store_true", help="delete the local file once copied")
+    ap.add_argument("--if-absent", action="store_true",
+                    help="gcs: create only; leave an object already there (PRESENT)")
+    ap.add_argument("--metadata", default=None, help="gcs: k=v,k=v object metadata")
     a = ap.parse_args()
 
     if a.to.startswith("gcs:"):
-        return upload_gcs(a.files, a.to[4:].strip("/"), a.env, a.remove)
+        md = dict(kv.split("=", 1) for kv in a.metadata.split(",")) if a.metadata else None
+        return upload_gcs(a.files, a.to[4:].strip("/"), a.env, a.remove, a.if_absent, md)
     from boto3.s3.transfer import TransferConfig
     kind, prefix = S.parse(a.to)
     if kind == "local":

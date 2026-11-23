@@ -34,7 +34,10 @@
 # Env (besides run_local.sh's):
 #   GCS_BUCKET            the bucket (no gs://); unset: make the files, upload nothing
 #   GOOGLE_APPLICATION_CREDENTIALS  service-account key .json with write access to it
-#   GCS_PATH              object folder template ({accum}h_accumulations/IFS_forecast_data/{year})
+#   GCS_PATH              object folder template ({accum}h_accumulations/IFS_forecast_data/{year});
+#                         SEWAA's operational folder: forecasts/IFS_{accum}h_forecast_data
+#   GCS_IF_ABSENT=1       create-only uploads tagged source=ecmwf-open-data-gik: a file already
+#                         there is never replaced (for GCS_BUCKET=cgan-cloud-run)
 #   GCS_PUBLIC_URL        e.g. https://storage.googleapis.com/<bucket> if the bucket is
 #                         public: the size checks then go over HTTPS, as run_forecast.py reads
 #   PRODUCTS_12           the 12z products (jurre-6h)
@@ -107,8 +110,17 @@ upload() {   # <date> <HH> <folder 6h|7d> <accum 6|24>: one NetCDF to the bucket
   f=$OUT/cgan-ifs-${fo}-ens/IFS_${d}_${h}Z.nc
   [ -s "$f" ] || { echo "!!!! $f missing"; return 1; }
   if [ -n "${GCS_BUCKET:-}" ]; then
-    $PY "$D/upload_files.py" --to "gcs:$GCS_BUCKET/$(gcs_dir "$a" "$y")" "$f" \
-      || { echo "!!!! upload of $f to gs://$GCS_BUCKET failed"; return 1; }
+    local flags=() out
+    # GCS_IF_ABSENT=1 (straight into SEWAA's operational folder): create only, never replace
+    # a file already there (Oxford's), and tag ours
+    [ "${GCS_IF_ABSENT:-0}" = 1 ] && flags=(--if-absent --metadata \
+      "source=ecmwf-open-data-gik,code=cGAN_tutorial@$(git -C "$D" rev-parse --short HEAD 2>/dev/null)")
+    out=$($PY "$D/upload_files.py" --to "gcs:$GCS_BUCKET/$(gcs_dir "$a" "$y")" "${flags[@]}" "$f" 2>&1) \
+      || { echo "$out" | tail -3; echo "!!!! upload of $f to gs://$GCS_BUCKET failed"; return 1; }
+    if echo "$out" | grep -q "^PRESENT"; then
+      echo "    gs://$GCS_BUCKET/$(gcs_dir "$a" "$y")/IFS_${d}_${h}Z.nc already there (Oxford's); not replaced"
+      return 0
+    fi
     n=$(remote_size "$a" "$d" "$h")
     if [ "$n" = "$(stat -c %s "$f")" ]; then
       echo "    gs://$GCS_BUCKET/$(gcs_dir "$a" "$y")/IFS_${d}_${h}Z.nc ($n bytes${GCS_PUBLIC_URL:+, public})"
