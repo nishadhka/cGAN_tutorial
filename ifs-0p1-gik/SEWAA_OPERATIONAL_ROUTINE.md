@@ -244,4 +244,40 @@ So a run is made by the first firing after its last step is published, and stays
 
 If wanted, add it as `MIN_AGE_H` (default 9) in the AUTO loop of `daily_sewaa.sh`.
 
+**AWS throttling, seen and handled (2026-11-27/28).**
+- **What failed.** On 20261127 at 11:15, the 00z 24h run failed. The readiness check had found +174 h on AWS, but the early virtual store pointed its references at `gs://ecmwf-open-data`, and GCS did not have those files yet. So step1's read-back through Icechunk failed (6/8 chunks). Oxford's file arrived at 12:00, so no slot stayed empty.
+- **The throttling.** On 2026-11-28, 24 of 76 quick `.index` GETs to AWS got **503 Service Unavailable**. While GCS does not have the object yet (404), the old fallback took GCS's 404 as final.
+- **What changed:**
+  - **The early store points at the mirror the readiness check used.** `daily_sewaa.sh` sets `REFS_ON=aws` or `gcs`, and `run_local.sh` passes it to `step1_build_virtual.py --refs-on`, so the references are `s3://ecmwf-forecasts/...` while only AWS has the step. The public store (§11) keeps `gs://`.
+  - **The readers give up only when every mirror says 404 in the same round** (`step1_build_virtual.get_ecmwf`, `cgan_dag._http`). A 503, 429 or timeout means back off and go round again, for 8 rounds and up to ~2 min.
+  - **step1's read-back through Icechunk retries** throttled reads (6 tries with backoff), as step4's `read_virtual` already did.
+
+  Tested on 20261128 00z (+54 h on AWS, not yet on GCS) while a backfill was loading AWS at the same time: the early store was built with `s3://` references and passed read-back 8/8. The `.index` reads took 112 s under that load.
+
+## 11. The public virtual store on source.coop, updated by every firing (2026-11-28)
+
+The virtual Icechunk store of the ECMWF IFS ENS 0.1° open data is public at:
+- `s3://e4drr-project/forecasts/ecmwf-ifs-0p1-icechunk-vd`
+- endpoint `https://data.source.coop`, read anonymously (`stores.open_virtual("sourcecoop:forecasts/ecmwf-ifs-0p1-icechunk-vd")`).
+
+It holds references only: every GRIB message of all 51 members, all steps and all fields, pointing at `gs://ecmwf-open-data`, about 13 MB per run. It is what the realization steps and outside users read. It had not been updated since 20261026 00z, because the hourly routine builds only throwaway early stores, truncated at +54 h or +174 h and deleted after upload.
+
+**Now, at the end of every firing,** `daily_sewaa.sh` calls [`vd_append_publish.sh`](vd_append_publish.sh) with the runs of the last 48 h (`VD_PUBLISH=1`, the default):
+1. **Already in the store** (its step1 commit is in the history): skipped.
+2. **Not yet published in full on GCS** (00z/12z to +360 h, 06z/18z to +144 h; GCS because the references point there): left for a later firing.
+3. **Otherwise:** `step1_build_virtual.py` appends the run, with no `--max-step`, to the full local store `/srv/state/ifs0p1/icechunk/ecmwf-ifs-0p1-icechunk-vd`, and checks 8 chunks by reading them back.
+4. **If any run was added,** `publish_local_to_source_coop.py` mirrors the store to source.coop. It uploads only objects not there yet, and the `repo` pointer last, so a reader never sees a pointer to missing objects. It uses the cached `source-coop login`, refreshed by `source-coop creds`.
+
+It runs inside the firing's lock, because the local store is not safe for concurrent commits. Each full run becomes public within about an hour of GCS completing it: 00z and 12z about 10–13 h after the run time, 06z and 18z about 9–10 h after.
+
+**The switch-over on 2026-11-28.** The local store (20261020 06z – 20261115 18z, 108 commits) and the old public one (20261020 06z – 20261026 00z, 19 commits) were separate histories. The local one is a superset, so it became the public one:
+- 20261116 00z onward were appended;
+- the store was mirrored (9,792 objects, 2.09 GB in 176 s), with the `repo` pointer last. The public store now holds 20261020 06z – 20261127 18z, read back anonymously;
+- the old public `repo` pointer is kept in `/srv/state/ifs0p1/work/sc-vd-backup/repo-20261128`. Re-uploading it restores the old view; the old objects were not deleted.
+
+**What to check:**
+- the log lines `################ virtual store (source.coop)`, `vd: appending …`, `read-back: 8/8`, `MIRROR COMPLETE`;
+- `!!!! vd: mirror to source.coop failed (source-coop login expired?)`. If you see it, run `source-coop login` once, interactively, as `ubuntu`. The next firing mirrors everything not yet uploaded.
+- `VD_PUBLISH=0` in `/srv/state/ifs0p1/sewaa-daily.env` switches the whole thing off.
+
 (The links work once `main` is pushed to icpac-igad/cGAN_tutorial.)

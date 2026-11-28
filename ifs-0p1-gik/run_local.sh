@@ -21,6 +21,8 @@
 #                       (step1) and read that instead; needs no upload either
 #   MAX_STEP=<h>        early start: step1 only up to +<h> h into a throwaway store
 #                       ($IFS0P1_LOCAL_ROOT/ecmwf-ifs-0p1-icechunk-vd-early/<run>-s<h>);
+#                       REFS_ON=aws points its refs at s3://ecmwf-forecasts (daily_sewaa.sh sets
+#                       it when only AWS has the step yet), default gcs;
 #                       e.g. 54 for jurre-6h, 174 for mvua-7d (daily_sewaa.sh sets it)
 #   IFS0P1_LOCAL_ROOT   stores (default ~/icechunk-local); OUTDIR (./nc); GAN_OUTDIR (./gan)
 #   THREADS (12 block threads), MEMBERS (all 51), NC_MEMBERS (all), DDOF (1)
@@ -72,7 +74,7 @@ if [ -n "${MAX_STEP:-}" ]; then
   echo "=== step1 early virtual store $VDDIR (steps up to +${MAX_STEP} h)"
   rm -rf "$VDDIR"
   $PY "$D/step1_build_virtual.py" --date $DATE --run $RUN --resolution 0p1 --store "$VDDIR" \
-      --max-step "$MAX_STEP" --verify 8 2>&1 | grep --line-buffered -v -E "$F"
+      --max-step "$MAX_STEP" --refs-on "${REFS_ON:-gcs}" --verify 8 2>&1 | grep --line-buffered -v -E "$F"
   tick step1_virtual
 elif [ "${BUILD_VD:-0}" = 1 ]; then
   VDDIR=$ROOT/ecmwf-ifs-0p1-icechunk-vd; VD=local:$VDDIR

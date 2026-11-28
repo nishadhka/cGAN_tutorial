@@ -47,6 +47,8 @@
 #   UPLOAD_SC=1           also upload to source.coop (SC_PREFIX, forecasts/ecmwf-ifs-0p1-sewaa),
 #                         with the cached `source-coop login`; off since 2026-11-13
 #   UPLOAD (1), UPLOAD_ONLY (0), FORCE (0), KEEP_STORE (0), NC_KEEP_DAYS (30), WAIT_H (10)
+#   VD_PUBLISH (1)        at the end, vd_append_publish.sh: runs published in full are
+#                         appended to the full virtual store, mirrored to source.coop
 # Credentials are read from files and never printed.
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
@@ -98,7 +100,8 @@ EOF
 published() {   # <date> <HH> <step>: the four .index and .grib2 files of that step are on a mirror
   local b
   for b in $(case $ECMWF_SOURCE in gcs) echo $G ;; aws) echo $S ;; *) echo $S $G ;; esac); do
-    on_mirror "$b" "$@" && { echo "    +$3 h published on ${b#https://}"; return 0; }
+    on_mirror "$b" "$@" && { echo "    +$3 h published on ${b#https://}"
+                             REFS_ON=$([ "$b" = "$S" ] && echo aws || echo gcs); return 0; }
   done
   return 1
 }
@@ -188,7 +191,7 @@ for c in "${CYCLES[@]}"; do
         [ $n = 0 ] && echo "#### waiting for $d ${h}z +${st} h (.index and .grib2 on AWS or GCS)  $(date -u +%FT%TZ)"
         n=$((n + 1)); sleep 300
       done
-      PRODUCTS=$prod MAX_STEP=$st bash "$D/run_local.sh" "$d$h" \
+      PRODUCTS=$prod MAX_STEP=$st REFS_ON=${REFS_ON:-gcs} bash "$D/run_local.sh" "$d$h" \
         || { echo "!!!! $d ${h}z $prod run_local.sh FAILED"; rc=1; continue; }
     fi
     if [ "${UPLOAD:-1}" = 1 ] && { [ -n "${GCS_BUCKET:-}" ] || [ "${UPLOAD_SC:-0}" = 1 ]; }; then
@@ -220,5 +223,10 @@ for c in "${CYCLES[@]}"; do
   fi
   df -h "$ROOT" | tail -1
 done
+# the public virtual store: append every run published in full, mirror to source.coop
+if [ "${VD_PUBLISH:-1}" = 1 ]; then
+  echo "################ virtual store (source.coop)  $(date -u +%FT%TZ)"
+  bash "$D/vd_append_publish.sh" "${CYCLES[@]}" || rc=1
+fi
 echo "################ done $(date -u +%FT%TZ) rc=$rc"
 exit $rc

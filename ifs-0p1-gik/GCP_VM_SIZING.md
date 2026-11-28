@@ -1,9 +1,14 @@
-# Running the open-data IFS feed on Google Cloud: a VM, or an hourly Cloud Run job (2026-11-28)
+# Running the open-data IFS feed and the public virtual store on Google Cloud: a VM, or an hourly Cloud Run job (2026-11-28)
 
-The hourly feed (`daily_sewaa.sh` + systemd timer, [SEWAA_OPERATIONAL_ROUTINE.md](SEWAA_OPERATIONAL_ROUTINE.md) §9–10) runs today on an EWC VM with 8 vCPU, 31 GB RAM and a 100 GB disk. That is far more than it needs. This note gives what the job measurably needs, and two ways to run it on Google Cloud, with set-up and cost for each:
+The hourly feed (`daily_sewaa.sh` + systemd timer, [SEWAA_OPERATIONAL_ROUTINE.md](SEWAA_OPERATIONAL_ROUTINE.md) §9–10) runs today on an EWC VM with 8 vCPU, 31 GB RAM and a 100 GB disk. That is far more than it needs. Each firing does two things:
+1. **The SEWAA input files:** it makes any `IFS_<date>_<HH>Z.nc` that `gs://cgan-cloud-run` does not have yet (6h at every run, 24h at 00z) and uploads it create-only.
+2. **The public virtual Icechunk store** of the ECMWF IFS ENS 0.1° open data, on **source.coop** (`s3://e4drr-project/forecasts/ecmwf-ifs-0p1-icechunk-vd`, [SEWAA_OPERATIONAL_ROUTINE.md](SEWAA_OPERATIONAL_ROUTINE.md) §11): every run ECMWF has published in full is appended and mirrored there. Unlike the input files, which are only needed when Oxford misses a run, **this happens for every run, every day.**
 
-- **A. A small VM** with the same systemd timer: about **$52/month**.
-- **B. A Cloud Run job** started every hour by Cloud Scheduler, like SEWAA's own `cgan-jobs-*`: about **$1.6–4.1/month**, or $0 inside the free tier.
+This note gives what the job measurably needs, and two ways to run it on Google Cloud, with set-up and cost for each:
+
+- **A. A small VM** with the same systemd timer: about **$54/month**. Both parts run as they do on EWC.
+- **B. A Cloud Run job** started every hour by Cloud Scheduler, like SEWAA's own `cgan-jobs-*`: about **$2.2–4.7/month**. The input files work unchanged. The virtual store needs a direct-append mode and unattended source.coop credentials first (§3).
+
 
 ## 1. What the job needs (measured)
 
@@ -27,6 +32,15 @@ A firing with nothing to make (every slot already has Oxford's file, or ECMWF ha
 - **About 48 GB/day is read** when all five files are made (4 × 4.8 + 29 GB). This is ingress, which Google does not charge for, from ECMWF's public buckets (anonymous; AWS Open Data and Google public datasets).
 - **Work per day:** about 18 min on 2 cores when Oxford is down and all five files are made. When Oxford delivers, nothing is made and each firing is a ~6 s check.
 
+**The virtual store part** was measured on 2026-11-28 by appending 20261127 00z in full (85 steps to +360 h, 742,478 references from 340 `.index` files) to a scratch store:
+
+| Step | Wall time | Peak RAM | Added to the store | Uploaded to source.coop |
+|---|---|---|---|---|
+| append one 00z/12z run (+360 h) | 44 s (`.index` 22 s, commit 6 s, read-back of 8 chunks 15 s) | 0.69 GB | ~13–17 MB | the same ~13–17 MB |
+| append one 06z/18z run (+144 h) | ~35–45 s (from the backfill log) | < 0.7 GB | ~8 MB | ~8 MB |
+
+That is **4 appends a day, ~3 min in all**, regardless of Oxford. The full local store holds every run since 20261020 06z: 1.5 GB on 2026-11-28, growing by about **50 MB a day (~1.5 GB a month)**. Its `.index` reads go to GCS, because a run is only appended once GCS has it in full; that keeps AWS's request budget for the time-critical input files.
+
 ## 2. Option A: a small VM with the systemd timer
 
 ### What it needs
@@ -34,10 +48,11 @@ A firing with nothing to make (every slot already has Oxford's file, or ECMWF ha
 | Resource | Minimum | Why |
 |---|---|---|
 | Machine | **e2-standard-2** (2 vCPU, 8 GB) | 24h in 10 min; 4.5–5.5 GB peak plus OS. The 4 GB e2-medium is **below** the measured peak |
-| Disk | **30 GB** balanced PD | OS ~10 GB, Python env 0.5 GB, one 24h store 2.5 GB, NetCDFs kept `NC_KEEP_DAYS` (30 days ≈ 14 GB; 7 days ≈ 3.5 GB) |
+| Disk | **50 GB** balanced PD | OS ~10 GB, Python env 0.5 GB, one 24h store 2.5 GB, NetCDFs kept `NC_KEEP_DAYS` (30 days ≈ 14 GB; 7 days ≈ 3.5 GB), and the **full virtual store** (1.5 GB now, +1.5 GB a month: ~20 GB after a year) |
 | Region | **europe-west1** (Belgium) | where `gs://cgan-cloud-run` is (uploads in-region, free); close to AWS eu-central-1 (Frankfurt) |
 | OS | Ubuntu 22.04/24.04 LTS | |
 | Identity | a service account with **Storage Object Creator + Storage Object Viewer** on `cgan-cloud-run` | Creator cannot overwrite or delete, which backs up the create-only upload |
+| source.coop | the `source-coop` CLI, logged in once as the service user | the mirror of the virtual store uses its cached login (`source-coop creds` refreshes it) |
 
 ### Set-up
 1. Clone `icpac-igad/cGAN_tutorial`, create the venv from `ifs-0p1-gik/requirements.txt` (Python 3.12), and copy the CONSTANTS folder used by the step7 dry run (1.1 MB).
@@ -48,16 +63,18 @@ A firing with nothing to make (every slot already has Oxford's file, or ECMWF ha
    GCS_IF_ABSENT=1
    GOOGLE_APPLICATION_CREDENTIALS=<key path>
    ```
-3. Install and enable `systemd/sewaa-daily.service` and `systemd/sewaa-daily.timer`, fixing the paths.
+3. Copy the full local virtual store from EWC (`/srv/state/ifs0p1/icechunk/ecmwf-ifs-0p1-icechunk-vd`, 1.5 GB) to the same place. Or copy the public store down from source.coop; it is the same store.
+4. Install the `source-coop` CLI and run `source-coop login` once, interactively, as the service user.
+5. Install and enable `systemd/sewaa-daily.service` and `systemd/sewaa-daily.timer`, fixing the paths.
 
 ### Cost (list prices, us-central1; europe-west1 is a few per cent higher)
 
 | | ~$/hour | ~$/month (730 h) |
 |---|---|---|
 | e2-standard-2, on demand | 0.067 | **~$49** |
-| 30 GB balanced disk | | ~$3 |
-| **Total, on demand** | | **~$52** |
-| with a 1-year committed-use discount (~37 % off the machine) | | ~$34 |
+| 50 GB balanced disk | | ~$5 |
+| **Total, on demand** | | **~$54** |
+| with a 1-year committed-use discount (~37 % off the machine) | | ~$36 |
 | e2-standard-2 Spot (can be stopped at any time; needs an automatic restart) | ~0.02–0.03 | ~$18–25 |
 
 E2 machines get no sustained-use discount. The VM costs the same whether Oxford is delivering or not, although on most days it makes nothing.
@@ -75,8 +92,11 @@ Cloud Run job sewaa-ifs-open-data (europe-west1, 1 task, 4 vCPU, 12 GiB, timeout
       │   ├─ already in cgan-cloud-run → skip
       │   ├─ not on AWS/GCS yet        → next firing
       │   └─ else run_local.sh → /tmp (in-memory) → upload create-only
+      │  vd_append_publish.sh: runs published in full on GCS, not yet in the store
+      │   └─ step1 append, straight into the store on source.coop (no local copy)
       ▼
 gs://cgan-cloud-run/forecasts/IFS_{6,24}h_forecast_data/   (read by SEWAA's cgan-jobs-*)
+s3://e4drr-project/forecasts/ecmwf-ifs-0p1-icechunk-vd     (https://data.source.coop, public)
 ```
 
 ### Sizing the task
@@ -93,6 +113,10 @@ The scripts run unchanged. Only the image and the settings are new:
 | `/srv/state/ifs0p1/...` | `OUTDIR=/tmp/nc`, `IFS0P1_LOCAL_ROOT=/tmp/icechunk`, `TIMING=/tmp/timing.tsv`, `NC_KEEP_DAYS=0` |
 | log file `daily-sewaa.log` | stdout → Cloud Logging (`gcloud logging read 'resource.labels.job_name="sewaa-ifs-open-data"'`) |
 | commit stamp from the git checkout | `.git` and `git` included in the image, so `code=cGAN_tutorial@<commit>` still works |
+| **virtual store:** append to the full local store, then mirror it to source.coop | **no local state survives an execution**, so append **straight into the source.coop store**. `step1_build_virtual.py --store s3://e4drr-project/forecasts/ecmwf-ifs-0p1-icechunk-vd` with `AWS_ENDPOINT_URL=https://data.source.coop` already works. `vd_append_publish.sh` needs a direct mode (`VD_DIRECT=1`): read the "already in the store" list from the source.coop store and skip the mirror. That is about half a day, **not written yet**. Icechunk on object storage also makes overlapping commits safe |
+| **source.coop login:** interactive `source-coop login`, refreshed from a file cache | needs **credentials that work unattended**: a long-lived Source Cooperative API key (access key and secret) for the `e4drr-project` account, kept in Secret Manager. The OIDC login cannot be done inside a job, and its refreshed token cannot be written back to a read-only secret. **To be confirmed with Source Cooperative** |
+
+Until those two points are done, run the job with `VD_PUBLISH=0`, and keep the virtual store on a machine with a disk: the EWC VM, or option A.
 
 ### Image (sketch, to be tested before switching over)
 
@@ -166,12 +190,14 @@ Billed seconds per execution (wall time plus ~15 s of start-up):
 | check only, nothing to make | ~20 | $0.002 |
 | makes a 6h file | ~130 | $0.012 |
 | makes the 24h file | ~460 | $0.044 |
+| appends one run to the virtual store (inside an execution that runs anyway) | +~50 | $0.005 |
 
 | Month | Executions | Billed s/month | vCPU-s | GiB-s | **Cloud Run $/month** |
 |---|---|---|---|---|---|
 | **Oxford delivering** (now): only checks | 24/day | ~14,400 | 58k | 173k | **~$1.40** |
 | **Oxford down all month**: 5 files/day + checks | 24/day | ~40,800 | 163k | 490k | **~$3.90** |
 | Typical (Oxford misses a few runs) | 24/day | ~16–20k | | | ~$1.6–2.0 |
+| **plus the virtual store**, every day: 4 appends × ~50 s | | +~6,000 | +24k | +72k | **+~$0.58** |
 
 The other items, monthly:
 
@@ -182,24 +208,31 @@ The other items, monthly:
 | Secret Manager: 1 secret version $0.06 + ~720 accesses (first 10k free) | ~0.06 |
 | Cloud Logging: a few MB/month, inside the 50 GiB free | 0 |
 | Network: reads from AWS/GCS are ingress (free); uploads to `cgan-cloud-run` are in-region (free) | 0 |
-| **Total** | **~$1.6 (Oxford delivering) to ~$4.1 (Oxford down all month)** |
+| Writes to source.coop: ~50 MB/day of references | 0 (outbound transfer from Cloud Run to the internet is ~1.5 GB/month, at most ~$0.15–0.20) |
+| **Total with the virtual store** | **~$2.2 (Oxford delivering) to ~$4.7 (Oxford down all month)** |
 
 ## 4. Comparison and recommendation
 
 | | A. VM (e2-standard-2) | B. Cloud Run job + Scheduler |
 |---|---|---|
-| Cost/month | ~$52 (≈$34 with a 1-year commitment) | **~$1.6–4.1** |
+| Cost/month | ~$54 (≈$36 with a 1-year commitment) | **~$2.2–4.7** |
 | Pays for idle time | yes, 24 h a day | no, per second of execution |
 | Set-up | copy of the EWC set-up, ~1 h | image + job + scheduler, ~half a day including a test |
-| Code changes | none | none (key via a Secret Manager mount; paths via env) |
+| Code changes, input files | none | none (key via a Secret Manager mount; paths via env) |
+| Virtual store on source.coop | **as today** (local store + mirror, cached login) | needs `VD_DIRECT=1` (~½ day) **and** an unattended source.coop API key (to confirm) |
 | Maintenance | OS updates, disk | rebuild the image when the code changes |
 | 24h file made in | ~10 min (2 vCPU) | ~7.5 min (4 vCPU) |
 | Same as SEWAA's own operations | no | yes (Cloud Run jobs + Cloud Scheduler) |
 
-**Recommendation: B, the Cloud Run job.** The feed is a backup that, while Oxford delivers, only checks and skips, so paying for a VM 24 hours a day buys nothing. B costs 12–30 times less and runs the same way as SEWAA's own jobs, in the same project. Keep the EWC timer running until B has made at least one 6h file and one 24h file on its own. A VM (A) is the fallback if Cloud Run is not wanted. Choose e2-standard-2, not e2-medium.
+**Recommendation: B, the Cloud Run job, in two steps.**
+- **Now:** the input files on Cloud Run with `VD_PUBLISH=0`. The input-file feed is a backup that, while Oxford delivers, only checks and skips, so paying for a VM 24 hours a day buys nothing. B costs 11–25 times less and runs the same way as SEWAA's own jobs, in the same project. Meanwhile the **virtual store stays on the EWC VM**, whose timer keeps running as it is. Running both is safe, because the uploads are create-only and the first file in wins.
+- **Then:** once `VD_DIRECT=1` is written and Source Cooperative has issued an unattended API key, move the virtual store onto the Cloud Run job as well, and retire the EWC timer.
+
+If the virtual store has to leave EWC before that, choose **A**: an e2-standard-2 with a 50 GB disk does both parts as they run today, for ~$54/month. Choose e2-standard-2, not e2-medium.
 
 ## 5. Notes
 
 - **Oxford usually comes first.** Oxford has been back since 20261123 18z and normally delivers 00z 6h at about 08:00, before ECMWF's open data are complete (09:44 on AWS). The feed fills the slots Oxford misses: 20261121 06z–20261123 12z, and 20261125 06z.
 - **Prices** are list prices as of November 2026, from Google's Cloud Run pricing page and third-party price lists for Compute Engine. Check them in the [GCP pricing calculator](https://cloud.google.com/products/calculator) before ordering. The Cloud Billing catalogue API is not enabled in `sewaa-416306`, so they could not be read from there.
+- **The virtual store is the part that runs every day.** The input files are needed only when Oxford misses a run; the source.coop store gets every run published in full, 4 a day. So "where does the job run" is decided by the virtual store's needs: a persistent disk and a source.coop login, or the direct mode and an API key.
 - **The Dockerfile and the deploy commands have not been run yet.** Test them with one `gcloud run jobs execute … --wait` before creating the scheduler.

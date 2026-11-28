@@ -72,6 +72,7 @@ def _http(url, a=None, b=None):
         urls = {"gcs": [url], "aws": [alt]}.get(os.environ.get("ECMWF_SOURCE", "auto"), [alt, url])
     delay = 0.5
     for attempt in range(8):
+        codes = []
         for u in urls:
             try:
                 out = urllib.request.urlopen(urllib.request.Request(u, headers=hdr),
@@ -80,8 +81,12 @@ def _http(url, a=None, b=None):
                     _STATS["src_aws" if u.startswith(AWS_HTTP) else "src_gcs"] += 1
                 return out
             except Exception as exc:                          # noqa: BLE001
-                if getattr(exc, "code", 503) in (400, 403, 404) and u == urls[-1]:
-                    raise
+                codes.append(getattr(exc, "code", 503))
+                err = exc
+        # missing on every mirror: really not there. A 503/429 (AWS throttling) while
+        # the other mirror has not got the object yet (404) is worth another round.
+        if all(c in (400, 403, 404) for c in codes):
+            raise err
         if attempt == 7:
             raise RuntimeError(f"GET {url} [{a}-{b}] failed on every source")
         time.sleep(delay + random.random() * delay)
