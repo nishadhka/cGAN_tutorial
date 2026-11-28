@@ -1,0 +1,4 @@
+6h-2c cores=0-1 rc=0 wall=113s peakRSS=1.35GB disk=452M verdict=VERDICT  PASS
+24h-2c cores=0-1 rc=0 wall=604s peakRSS=4.54GB disk=2.8G verdict=VERDICT  PASS
+24h-4c cores=0-3 rc=0 wall=440s peakRSS=4.63GB disk=2.8G verdict=VERDICT  PASS
+24h-8c cores=0-7 rc=0 wall=398s peakRSS=5.44GB disk=2.8G verdict=VERDICT  PASS
