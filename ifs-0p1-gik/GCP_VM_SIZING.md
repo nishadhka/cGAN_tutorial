@@ -1,12 +1,15 @@
-# Running the open-data IFS feed on a GCP VM: RAM, CPU, disk and cost (2026-11-28)
+# Running the open-data IFS feed on Google Cloud: a VM, or an hourly Cloud Run job (2026-11-28)
 
-The hourly feed (`daily_sewaa.sh` + systemd timer, [SEWAA_OPERATIONAL_ROUTINE.md](SEWAA_OPERATIONAL_ROUTINE.md) §9–10) runs today on an EWC VM with 8 vCPU, 31 GB RAM and a 100 GB disk. That is far more than it needs. This note gives the smallest machine that does the job, measured rather than guessed, and what it would cost on Google Cloud.
+The hourly feed (`daily_sewaa.sh` + systemd timer, [SEWAA_OPERATIONAL_ROUTINE.md](SEWAA_OPERATIONAL_ROUTINE.md) §9–10) runs today on an EWC VM with 8 vCPU, 31 GB RAM and a 100 GB disk. That is far more than it needs. This note gives what the job measurably needs, and two ways to run it on Google Cloud, with set-up and cost for each:
 
-## 1. What was measured
+- **A. A small VM** with the same systemd timer: about **$52/month**.
+- **B. A Cloud Run job** started every hour by Cloud Scheduler, like SEWAA's own `cgan-jobs-*`: about **$1.6–4.1/month**, or $0 inside the free tier.
+
+## 1. What the job needs (measured)
 
 On 2026-11-28, both products for 20261127 00z were made with `run_local.sh` (the same code the timer runs, no upload), pinned with `taskset` to 2, 4 and 8 cores. Peak memory is the summed RSS of the whole process tree, sampled every second ([runs/measure_resources.sh](runs/measure_resources.sh); raw results in [runs/2026-11-28-resource-measurements.txt](runs/2026-11-28-resource-measurements.txt)).
 
-| Run | Cores | Wall time | Peak RAM | Data read from AWS/GCS | Disk while running | Check |
+| Run | Cores | Wall time | Peak RAM | Data read from AWS/GCS | Local disk while running | Check |
 |---|---|---|---|---|---|---|
 | 6h (+30…54 h) | 2 | 113 s | 1.35 GB | 4.8 GB | 0.45 GB | PASS |
 | 24h (+6…174 h) | 2 | 604 s | 4.54 GB | 29.1 GB | 2.8 GB | PASS |
@@ -15,56 +18,188 @@ On 2026-11-28, both products for 20261127 00z were made with `run_local.sh` (the
 
 Per stage, 24h on 2 cores: step1 (virtual store) 21 s, step4 (range reads + decode) 486 s, step5 (checks) 29 s, step6 (NetCDF) 58 s, step7 (dry run) 9 s.
 
-**What this shows:**
-- **The job is mostly network-bound.** Going from 2 to 8 cores only cuts the 24h run from 10 to 6.6 min. Step4's range reads dominate, and extra cores mostly add parallel downloads.
-- **RAM peaks at ~4.5 GB** (24h run, 51 members × 29 lead times held for the mean and SD). It grows a little with cores because there are more decode threads (`THREADS`, default 12). The 6h runs need under 1.5 GB.
-- **Disk while running** is the local Icechunk store (2.5 GB for 24h). It is deleted after upload.
-- **Data volume per day:** 4 × 4.8 GB + 29 GB ≈ **48 GB/day read** (~1.5 TB/month). That is ingress, which GCP does not charge for. The reads are anonymous requests to ECMWF's public buckets: AWS Open Data sponsorship covers egress from `s3://ecmwf-forecasts`, and `gs://ecmwf-open-data` is a public Google bucket.
-- **Time per day:** about 18 min of real work on 2 cores (4 × ~2 min + ~10 min). The other 23 hourly firings only check and skip, at ~3.5 s of CPU each.
+A firing with nothing to make (every slot already has Oxford's file, or ECMWF has not published yet) takes about 6 s of wall time and 3.5 s of CPU. It only does size lookups in `cgan-cloud-run` and HEAD requests to the mirrors.
 
-## 2. Minimum machine
+**What this shows:**
+- **The job is network-bound.** Going from 2 to 8 cores only cuts the 24h run from 10 to 6.6 min; step4's range reads dominate.
+- **RAM peaks at ~4.5–5.5 GB** in the 24h run (51 members × 29 lead times held for the mean and SD). The 6h runs need under 1.5 GB.
+- **Local disk** is the Icechunk store (2.5 GB for 24h). It is deleted after upload, so the job keeps no state between firings; whether a file is still needed is decided by looking in `cgan-cloud-run`.
+- **About 48 GB/day is read** when all five files are made (4 × 4.8 + 29 GB). This is ingress, which Google does not charge for, from ECMWF's public buckets (anonymous; AWS Open Data and Google public datasets).
+- **Work per day:** about 18 min on 2 cores when Oxford is down and all five files are made. When Oxford delivers, nothing is made and each firing is a ~6 s check.
+
+## 2. Option A: a small VM with the systemd timer
+
+### What it needs
 
 | Resource | Minimum | Why |
 |---|---|---|
-| vCPU | **2** | 24h in 10 min, well inside the hour between firings; more cores buy little |
-| RAM | **8 GB** | 4.5–5.5 GB peak plus OS; 4 GB (e2-medium) is **below** the measured peak |
-| Disk | **30 GB** balanced PD | OS ~10 GB, two Python envs 1.9 GB, one 24h store 2.5 GB, NetCDFs kept locally `NC_KEEP_DAYS` (30 days ≈ 14 GB; set 7 to keep ~3.5 GB) |
-| Region | **europe-west1** (Belgium) | where `gs://cgan-cloud-run` is (uploads stay in-region, free), next to AWS eu-central-1 (Frankfurt) |
-| OS | Ubuntu 22.04/24.04 LTS | systemd timer as on EWC; libaec, Python 3.11 env and venv-infer copied from `/srv/state/ifs0p1` |
+| Machine | **e2-standard-2** (2 vCPU, 8 GB) | 24h in 10 min; 4.5–5.5 GB peak plus OS. The 4 GB e2-medium is **below** the measured peak |
+| Disk | **30 GB** balanced PD | OS ~10 GB, Python env 0.5 GB, one 24h store 2.5 GB, NetCDFs kept `NC_KEEP_DAYS` (30 days ≈ 14 GB; 7 days ≈ 3.5 GB) |
+| Region | **europe-west1** (Belgium) | where `gs://cgan-cloud-run` is (uploads in-region, free); close to AWS eu-central-1 (Frankfurt) |
+| OS | Ubuntu 22.04/24.04 LTS | |
+| Identity | a service account with **Storage Object Creator + Storage Object Viewer** on `cgan-cloud-run` | Creator cannot overwrite or delete, which backs up the create-only upload |
 
-**Recommended: `e2-standard-2` (2 vCPU, 8 GB) with a 30 GB balanced disk.**
+### Set-up
+1. Clone `icpac-igad/cGAN_tutorial`, create the venv from `ifs-0p1-gik/requirements.txt` (Python 3.12), and copy the CONSTANTS folder used by the step7 dry run (1.1 MB).
+2. Put a key for the service account at a path readable only by the user, and create `/srv/state/ifs0p1/sewaa-daily.env` as on EWC:
+   ```
+   GCS_BUCKET=cgan-cloud-run
+   GCS_PATH=forecasts/IFS_{accum}h_forecast_data
+   GCS_IF_ABSENT=1
+   GOOGLE_APPLICATION_CREDENTIALS=<key path>
+   ```
+3. Install and enable `systemd/sewaa-daily.service` and `systemd/sewaa-daily.timer`, fixing the paths.
 
-An `e2-medium` (2 shared vCPU, 4 GB) would only work with a smaller `THREADS` and swap. That is untested, and an out-of-memory kill would cost the 24h file. Not recommended.
+### Cost (list prices, us-central1; europe-west1 is a few per cent higher)
 
-## 3. Cost on GCP
+| | ~$/hour | ~$/month (730 h) |
+|---|---|---|
+| e2-standard-2, on demand | 0.067 | **~$49** |
+| 30 GB balanced disk | | ~$3 |
+| **Total, on demand** | | **~$52** |
+| with a 1-year committed-use discount (~37 % off the machine) | | ~$34 |
+| e2-standard-2 Spot (can be stopped at any time; needs an automatic restart) | ~0.02–0.03 | ~$18–25 |
 
-These are list prices for us-central1, per hour, on-demand. europe-west1 is a few per cent higher. Check them in the [GCP pricing calculator](https://cloud.google.com/products/calculator) before ordering.
+E2 machines get no sustained-use discount. The VM costs the same whether Oxford is delivering or not, although on most days it makes nothing.
 
-| Option | Machine | ~$/hour | ~$/month (730 h) | Notes |
-|---|---|---|---|---|
-| A. On-demand VM | e2-standard-2 | 0.067 | **~$49** + disk ~$3 | simplest; same setup as EWC |
-| A'. 1-year committed use | e2-standard-2 | ~0.042 | **~$31** + disk | ~37 % off, billed for 12 months |
-| B. Spot VM | e2-standard-2 | ~0.02–0.03 | **~$15–22** + disk | can be stopped by Google at any time; needs an automatic restart (instance schedule or a small Cloud Function). The 48 h lookback recovers missed runs once it is back |
-| C. Cloud Run job (no VM) | 2 vCPU, 8 GiB, per second | — | **~$0–3** | ~1,300 s/day of work ≈ 80k vCPU-s and 320k GiB-s a month, within or near Cloud Run's monthly free tier. Needs porting (§4) |
-| For comparison | e2-standard-4 (4 vCPU, 16 GB) | 0.134 | ~$98 | saves ~3 min on the 24h run; not worth it |
-| For comparison | e2-medium (2 shared vCPU, 4 GB) | ~0.034 | ~$24 | too little RAM (§2) |
+## 3. Option B: a Cloud Run job, started hourly by Cloud Scheduler
 
-E2 machines get no sustained-use discount. Uploads into a bucket in the same region and anonymous reads of the public ECMWF buckets cost nothing.
+This is the way SEWAA already runs its own forecasts (`cgan-jobs-*`, Cloud Scheduler every 30 min, [SEWAA_OPERATIONAL_ROUTINE.md](SEWAA_OPERATIONAL_ROUTINE.md) §3). It is billed per second of execution, so the 23 empty firings a day cost a few seconds each, and there is no machine to maintain.
 
-## 4. Which to choose
+```
+Cloud Scheduler "15 * * * *" (UTC)
+      │  HTTP POST  …/jobs/sewaa-ifs-open-data:run   (OAuth, scheduler service account)
+      ▼
+Cloud Run job sewaa-ifs-open-data (europe-west1, 1 task, 4 vCPU, 12 GiB, timeout 1 h, 0 retries)
+      │  daily_sewaa.sh (AUTO): runs of the last 48 h
+      │   ├─ already in cgan-cloud-run → skip
+      │   ├─ not on AWS/GCS yet        → next firing
+      │   └─ else run_local.sh → /tmp (in-memory) → upload create-only
+      ▼
+gs://cgan-cloud-run/forecasts/IFS_{6,24}h_forecast_data/   (read by SEWAA's cgan-jobs-*)
+```
 
-- **To move the current setup as it is:** choose **A, an on-demand e2-standard-2 in europe-west1, at about $52/month**. Install the repo, the two Python environments and the two systemd units (`systemd/`), and copy `/srv/state/ifs0p1/sewaa-daily.env`. Use the VM's own service account with write access to `gs://cgan-cloud-run` instead of a key file. If it runs for a year, a committed-use discount brings it to about $34.
-- **The cheapest option is C, a Cloud Run job**, triggered every hour by Cloud Scheduler like SEWAA's own `cgan-jobs-*`. It costs almost nothing, because it is billed only for the ~20 min of work a day. Porting means:
-  - building an image from this directory;
-  - running `daily_sewaa.sh` once per execution (no timer and no `flock`; set the job's max retries to 0);
-  - putting the Icechunk store on the in-memory disk, so the task needs ~8–10 GiB in total;
-  - setting `NC_KEEP_DAYS=0`, since nothing persists between executions;
-  - giving the job a 1 h timeout.
+### Sizing the task
+On Cloud Run, the local disk (`/tmp`) is **in memory**, so the store and NetCDFs count against the task's memory: 4.6 GB process peak + 2.5 GB store + 0.3 GB NetCDF + overhead ≈ 8 GiB, too tight for an 8 GiB task. **Use 12 GiB.** Cloud Run needs at least 4 vCPU for more than 8 GiB, so the task is **4 vCPU / 12 GiB**. That gives the measured 4-core time, 440 s for the 24h file.
 
-  That is a day or two of work, with a test run before switching over.
-- **Spot (B) is not worth the extra restart plumbing** compared with C.
+### What changes compared with the VM
+The scripts run unchanged. Only the image and the settings are new:
+
+| On the VM | In the Cloud Run job |
+|---|---|
+| systemd timer at :15 | Cloud Scheduler `15 * * * *`, time zone UTC |
+| `flock` against overlapping firings | kept (harmless). A 24h run takes ~8 min, far below the 1 h period |
+| key file in `sewaa-daily.env` | the same key from **Secret Manager**, mounted as a file. Then `GOOGLE_APPLICATION_CREDENTIALS` needs no code change |
+| `/srv/state/ifs0p1/...` | `OUTDIR=/tmp/nc`, `IFS0P1_LOCAL_ROOT=/tmp/icechunk`, `TIMING=/tmp/timing.tsv`, `NC_KEEP_DAYS=0` |
+| log file `daily-sewaa.log` | stdout → Cloud Logging (`gcloud logging read 'resource.labels.job_name="sewaa-ifs-open-data"'`) |
+| commit stamp from the git checkout | `.git` and `git` included in the image, so `code=cGAN_tutorial@<commit>` still works |
+
+### Image (sketch, to be tested before switching over)
+
+`ifs-0p1-gik/Dockerfile`, built from the repository root so `.git` is in the context:
+
+```dockerfile
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl git util-linux \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY ifs-0p1-gik/requirements.txt ifs-0p1-gik/requirements.txt
+RUN pip install --no-cache-dir -r ifs-0p1-gik/requirements.txt
+COPY .git .git
+COPY ifs-0p1-gik ifs-0p1-gik
+COPY tensorflow-dev-test/cgan_compact_20260202/CONSTANTS tensorflow-dev-test/cgan_compact_20260202/CONSTANTS
+ENV PY=/usr/local/bin/python OUTDIR=/tmp/nc IFS0P1_LOCAL_ROOT=/tmp/icechunk \
+    TIMING=/tmp/timing.tsv NC_KEEP_DAYS=0 HOME=/tmp
+WORKDIR /app/ifs-0p1-gik
+ENTRYPOINT ["bash", "daily_sewaa.sh"]
+```
+
+The image is about 1 GB: the scientific Python stack and `imagecodecs`, which carries libaec. TensorFlow is not needed, because the step7 dry run only checks the inputs.
+
+### Deploy (project `sewaa-416306`, region `europe-west1`)
+
+```bash
+R=europe-west1; P=sewaa-416306; IMG=$R-docker.pkg.dev/$P/cgan/sewaa-ifs-open-data:latest
+
+# image
+gcloud artifacts repositories create cgan --repository-format=docker --location=$R   # once
+gcloud builds submit --tag $IMG --file ifs-0p1-gik/Dockerfile .
+
+# identity: create-only access to the operational bucket, and the key as a secret
+gcloud iam service-accounts create sewaa-ifs-feed
+gcloud storage buckets add-iam-policy-binding gs://cgan-cloud-run \
+  --member=serviceAccount:sewaa-ifs-feed@$P.iam.gserviceaccount.com --role=roles/storage.objectCreator
+gcloud storage buckets add-iam-policy-binding gs://cgan-cloud-run \
+  --member=serviceAccount:sewaa-ifs-feed@$P.iam.gserviceaccount.com --role=roles/storage.objectViewer
+gcloud iam service-accounts keys create /tmp/k.json --iam-account=sewaa-ifs-feed@$P.iam.gserviceaccount.com
+gcloud secrets create sewaa-ifs-feed-key --data-file=/tmp/k.json && rm /tmp/k.json
+gcloud secrets add-iam-policy-binding sewaa-ifs-feed-key \
+  --member=serviceAccount:sewaa-ifs-feed@$P.iam.gserviceaccount.com --role=roles/secretmanager.secretAccessor
+
+# the job
+gcloud run jobs create sewaa-ifs-open-data --image $IMG --region $R \
+  --cpu 4 --memory 12Gi --tasks 1 --parallelism 1 --max-retries 0 --task-timeout 3600 \
+  --service-account sewaa-ifs-feed@$P.iam.gserviceaccount.com \
+  --set-secrets /secrets/key.json=sewaa-ifs-feed-key:latest \
+  --set-env-vars "GCS_BUCKET=cgan-cloud-run,GCS_PATH=forecasts/IFS_{accum}h_forecast_data,GCS_IF_ABSENT=1,ECMWF_SOURCE=auto,GOOGLE_APPLICATION_CREDENTIALS=/secrets/key.json"
+
+# the hourly trigger
+gcloud run jobs execute sewaa-ifs-open-data --region $R --wait      # one test run first
+gcloud scheduler jobs create http sewaa-ifs-open-data-hourly --location $R \
+  --schedule "15 * * * *" --time-zone UTC \
+  --uri "https://run.googleapis.com/v2/projects/$P/locations/$R/jobs/sewaa-ifs-open-data:run" \
+  --http-method POST --oauth-service-account-email sewaa-ifs-feed@$P.iam.gserviceaccount.com
+gcloud run jobs add-iam-policy-binding sewaa-ifs-open-data --region $R \
+  --member=serviceAccount:sewaa-ifs-feed@$P.iam.gserviceaccount.com --role=roles/run.invoker
+```
+
+`GCS_PATH` has no comma, so it is safe inside `--set-env-vars`. If a value ever contains a comma, use `--env-vars-file`. Switch the EWC timer off (`sudo systemctl disable --now sewaa-daily.timer`) only after a few Cloud Run firings have shown the expected log lines. Running both for a while is safe, because the upload is create-only and the first file in wins.
+
+### Cost
+
+Cloud Run jobs prices (Tier 1 regions, which include europe-west1): **$0.000018 per vCPU-second and $0.000002 per GiB-second**. A 4 vCPU / 12 GiB task therefore costs $0.000096 per second ($0.35 per hour while running). The free tier for jobs is the first **240,000 vCPU-seconds and 450,000 GiB-seconds per month, per billing account**. SEWAA's own `cgan-jobs-*` share that allowance and probably use it up, so the costs below are at the paid rate.
+
+Billed seconds per execution (wall time plus ~15 s of start-up):
+
+| Execution | Billed s | Cost each |
+|---|---|---|
+| check only, nothing to make | ~20 | $0.002 |
+| makes a 6h file | ~130 | $0.012 |
+| makes the 24h file | ~460 | $0.044 |
+
+| Month | Executions | Billed s/month | vCPU-s | GiB-s | **Cloud Run $/month** |
+|---|---|---|---|---|---|
+| **Oxford delivering** (now): only checks | 24/day | ~14,400 | 58k | 173k | **~$1.40** |
+| **Oxford down all month**: 5 files/day + checks | 24/day | ~40,800 | 163k | 490k | **~$3.90** |
+| Typical (Oxford misses a few runs) | 24/day | ~16–20k | | | ~$1.6–2.0 |
+
+The other items, monthly:
+
+| Item | $/month |
+|---|---|
+| Cloud Scheduler: $0.10 per job (3 free per billing account; SEWAA already uses 4) | 0.10 |
+| Artifact Registry: ~1 GB image, first 0.5 GB free, then $0.10/GB | ~0.05 |
+| Secret Manager: 1 secret version $0.06 + ~720 accesses (first 10k free) | ~0.06 |
+| Cloud Logging: a few MB/month, inside the 50 GiB free | 0 |
+| Network: reads from AWS/GCS are ingress (free); uploads to `cgan-cloud-run` are in-region (free) | 0 |
+| **Total** | **~$1.6 (Oxford delivering) to ~$4.1 (Oxford down all month)** |
+
+## 4. Comparison and recommendation
+
+| | A. VM (e2-standard-2) | B. Cloud Run job + Scheduler |
+|---|---|---|
+| Cost/month | ~$52 (≈$34 with a 1-year commitment) | **~$1.6–4.1** |
+| Pays for idle time | yes, 24 h a day | no, per second of execution |
+| Set-up | copy of the EWC set-up, ~1 h | image + job + scheduler, ~half a day including a test |
+| Code changes | none | none (key via a Secret Manager mount; paths via env) |
+| Maintenance | OS updates, disk | rebuild the image when the code changes |
+| 24h file made in | ~10 min (2 vCPU) | ~7.5 min (4 vCPU) |
+| Same as SEWAA's own operations | no | yes (Cloud Run jobs + Cloud Scheduler) |
+
+**Recommendation: B, the Cloud Run job.** The feed is a backup that, while Oxford delivers, only checks and skips, so paying for a VM 24 hours a day buys nothing. B costs 12–30 times less and runs the same way as SEWAA's own jobs, in the same project. Keep the EWC timer running until B has made at least one 6h file and one 24h file on its own. A VM (A) is the fallback if Cloud Run is not wanted. Choose e2-standard-2, not e2-medium.
 
 ## 5. Notes
 
-- **The feed is a backup.** Oxford has been back since 20261123 18z and normally delivers 00z 6h at about 08:00, before ECMWF's open data are complete (09:44 on AWS). So most hours the feed only checks and skips, and on most days it makes no file. The machine has to be ready for the days Oxford misses: 20261121 06z–20261123 12z, and 20261125 06z.
-- **More cores do not help much,** because the time is in the network reads. On a 2 vCPU machine, keep `THREADS` at its default (12). The decode threads mostly wait on HTTP.
+- **Oxford usually comes first.** Oxford has been back since 20261123 18z and normally delivers 00z 6h at about 08:00, before ECMWF's open data are complete (09:44 on AWS). The feed fills the slots Oxford misses: 20261121 06z–20261123 12z, and 20261125 06z.
+- **Prices** are list prices as of November 2026, from Google's Cloud Run pricing page and third-party price lists for Compute Engine. Check them in the [GCP pricing calculator](https://cloud.google.com/products/calculator) before ordering. The Cloud Billing catalogue API is not enabled in `sewaa-416306`, so they could not be read from there.
+- **The Dockerfile and the deploy commands have not been run yet.** Test them with one `gcloud run jobs execute … --wait` before creating the scheduler.
