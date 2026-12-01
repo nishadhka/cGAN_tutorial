@@ -98,20 +98,27 @@ EOF
 }
 
 published() {   # <date> <HH> <step>: the four .index and .grib2 files of that step are on a mirror
+  # GCS first: when GCS has the step, the whole run reads GCS (refs gs://, ECMWF_SOURCE=gcs).
+  # AWS only while GCS does not have it yet, as an early attempt: AWS throttles hard just
+  # when a run comes out (SlowDown on every read, 2026-11-30/12-01), and the store's
+  # s3:// refs have no fallback. Sets REFS_ON and RUN_SRC.
   local b
-  for b in $(case $ECMWF_SOURCE in gcs) echo $G ;; aws) echo $S ;; *) echo $S $G ;; esac); do
+  for b in $(case $ECMWF_SOURCE in gcs) echo $G ;; aws) echo $S ;; *) echo $G $S ;; esac); do
     on_mirror "$b" "$@" && { echo "    +$3 h published on ${b#https://}"
-                             REFS_ON=$([ "$b" = "$S" ] && echo aws || echo gcs); return 0; }
+      if [ "$b" = "$S" ]; then REFS_ON=aws RUN_SRC=$ECMWF_SOURCE; else REFS_ON=gcs RUN_SRC=gcs; fi
+      return 0; }
   done
   return 1
 }
 
 on_mirror() {   # <base URL> <date> <HH> <step>
-  local G=$1 d=$2 h=$3 st=$4 s x
+  local G=$1 d=$2 h=$3 st=$4 s x q=
+  # GCS serves public objects with max-age=3600: a unique query skips its edge cache
+  [[ $G == *storage.googleapis.com* ]] && q="?nocache=$$"
   for s in enfo/${d}${h}0000-${st}h-enfo-ef-pl enfo/${d}${h}0000-${st}h-enfo-ef-sfc \
            oper/${d}${h}0000-${st}h-oper-fc-pl oper/${d}${h}0000-${st}h-oper-fc-sfc; do
     for x in index grib2; do
-      [ "$(curl -s -o /dev/null -w '%{http_code}' -I "$G/$d/${h}z/ifs/0p1/$s.$x")" = 200 ] || return 1
+      [ "$(curl -s -o /dev/null -w '%{http_code}' -I "$G/$d/${h}z/ifs/0p1/$s.$x$q")" = 200 ] || return 1
     done
   done
 }
@@ -191,8 +198,16 @@ for c in "${CYCLES[@]}"; do
         [ $n = 0 ] && echo "#### waiting for $d ${h}z +${st} h (.index and .grib2 on AWS or GCS)  $(date -u +%FT%TZ)"
         n=$((n + 1)); sleep 300
       done
-      PRODUCTS=$prod MAX_STEP=$st REFS_ON=${REFS_ON:-gcs} bash "$D/run_local.sh" "$d$h" \
-        || { echo "!!!! $d ${h}z $prod run_local.sh FAILED"; rc=1; continue; }
+      if ! PRODUCTS=$prod MAX_STEP=$st REFS_ON=${REFS_ON:-gcs} ECMWF_SOURCE=${RUN_SRC:-$ECMWF_SOURCE} \
+           bash "$D/run_local.sh" "$d$h"; then
+        if [ "${REFS_ON:-gcs}" = aws ] && [ $AUTO = 1 ]; then
+          # the early attempt from AWS (GCS has not got the step yet): not a failure
+          echo "    $d ${h}z $prod: early attempt from AWS failed (throttled?); next firing, from GCS once it has the step"
+        else
+          echo "!!!! $d ${h}z $prod run_local.sh FAILED"; rc=1
+        fi
+        continue
+      fi
     fi
     if [ "${UPLOAD:-1}" = 1 ] && { [ -n "${GCS_BUCKET:-}" ] || [ "${UPLOAD_SC:-0}" = 1 ]; }; then
       t0=$(date +%s)

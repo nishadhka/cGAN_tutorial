@@ -35,7 +35,7 @@ full_on_gcs() {   # <date> <HH>: the four .index and .grib2 of the run's last st
   for s in enfo/${d}${h}0000-${st}h-enfo-ef-pl enfo/${d}${h}0000-${st}h-enfo-ef-sfc \
            oper/${d}${h}0000-${st}h-oper-fc-pl oper/${d}${h}0000-${st}h-oper-fc-sfc; do
     for x in index grib2; do
-      [ "$(curl -s -o /dev/null -w '%{http_code}' -I "$G/$d/${h}z/ifs/0p1/$s.$x")" = 200 ] || return 1
+      [ "$(curl -s -o /dev/null -w '%{http_code}' -I "$G/$d/${h}z/ifs/0p1/$s.$x?nocache=$$")" = 200 ] || return 1
     done
   done
 }

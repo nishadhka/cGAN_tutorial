@@ -97,6 +97,12 @@ def get(url, rng=None, tries=6):
     raise err
 
 
+# GCS serves the public objects with Cache-Control max-age=3600, so after ECMWF rewrites a
+# file (20261201 00z oper, republished 11:17) its edge cache can hand out the old .index
+# with the new .grib2 for up to an hour. A query unique to this process skips that cache.
+_NOCACHE = f"?nocache={int(_time.time())}"
+
+
 def get_ecmwf(key, rng=None):
     """GET one ECMWF open-data object (key below the bucket) from the ECMWF_SOURCE mirrors."""
     src = os.environ.get("ECMWF_SOURCE", "auto")
@@ -109,7 +115,7 @@ def get_ecmwf(key, rng=None):
         codes = []
         for base in bases:
             try:
-                return get(base + key, rng, tries=1)
+                return get(base + key + (_NOCACHE if base == GCS_HTTP else ""), rng, tries=1)
             except Exception as e:                            # noqa: BLE001
                 err = e
                 codes.append(getattr(e, "code", None))
