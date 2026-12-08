@@ -2,5 +2,7 @@
 numpy==2.5.1
 netCDF4==1.7.4               # writes the NetCDF
 imagecodecs==2026.10.10      # carries libaec, which decodes the GRIB2 (CCSDS) data
-gribberish==1.6.0            # decodes whole GRIB2 messages for the bit-exact check
+gribberish==1.6.0            # decodes whole GRIB2 messages read through the virtual store
+icechunk==2.1.1              # the local virtual store of each run
+zarr==3.2.1                  # the arrays inside that store
 google-cloud-storage==3.4.1  # only for --upload

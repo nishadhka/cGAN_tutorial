@@ -7,21 +7,24 @@
 RUN is YYYYMMDDHH (HH = 00, 06, 12 or 18). The 6h file holds +30..54 h and can be made
 from every run; the 24h file holds +0..174 h and needs a 00z or 12z run.
 
-What it does, in order (the "grib-index-kerchunk" method, with no Icechunk store):
+What it does, in order (the "grib-index-kerchunk" method):
   1. skip      with --upload: stop if SEWAA's bucket already has the file (Oxford's or ours)
   2. ready?    are the GRIB2 files of the last lead time needed on Google Cloud (preferred)
                or, as an early attempt, on AWS? If neither: stop, try again later
-  3. read      for each of the 14 fields, each lead time and each of the 51 members: look up
-               the message's byte range in the GRIB2 .index file, then ONE HTTP range request
-               for the first part of the message, which holds the East Africa rows, decoded
-               with libaec. Nothing else is downloaded
-  4. reduce    ensemble mean and sample standard deviation (ddof 1) over the 51 members on
+  3. virtual   ** a VIRTUAL ICECHUNK STORE of the run is built on local disk **, in
+     store     virtual-store/<run>-<product>/ next to this script (--vd-dir), from the GRIB2
+               .index files: for each of the 14 fields, lead times and 51 members, a
+               reference (file, byte offset, length) to the GRIB2 message. No data is
+               copied, and it is NOT published. A missing field or member stops here
+  4. read      through those references: ONE HTTP range request per message for its first
+               part, which holds the East Africa rows, decoded with libaec
+  5. reduce    ensemble mean and sample standard deviation (ddof 1) over the 51 members on
                the native 0.1 deg grid, then onto the cGAN 384 x 352 grid (mean of the 4
                surrounding points). tp, cp and ssr become 6 h increments
-  5. check     8 random messages read whole and decoded by gribberish must equal the
+  6. check     8 random messages read whole THROUGH THE VIRTUAL STORE must equal the
                prefix read exactly; values finite; members differ; tp/cp/ssr never decrease
-  6. write     the NetCDF, with the ECMWF open-data acknowledgement (CC BY 4.0)
-  7. upload    with --upload: create-only, so a file already there is never replaced
+  7. write     the NetCDF, with the ECMWF open-data acknowledgement (CC BY 4.0)
+  8. upload    with --upload: create-only, so a file already there is never replaced
 
 Exit status: 0 made (and uploaded, or already there), 10 skipped (already in the bucket),
 11 not published yet, 12 early attempt from AWS failed (throttled; try again later),
@@ -98,6 +101,9 @@ NOCACHE = f"?nocache={int(time.time())}"      # GCS caches public files 1 h: ski
 
 THREADS = 48                                  # HTTP range requests in flight
 HERE = os.path.dirname(os.path.abspath(__file__))
+# icechunk warns that a store on local disk is not safe for CONCURRENT commits; here one
+# process writes each store once (and sewaa_hourly.sh runs one firing at a time)
+os.environ.setdefault("ICECHUNK_LOG", "error")
 warnings.filterwarnings("ignore", category=DeprecationWarning, module="netCDF4")
 warnings.filterwarnings("ignore", message="Setting the shape on a NumPy array")
 
@@ -255,16 +261,15 @@ def box_offsets(K, ny):
 _SHARE = {}                                   # field -> share of the message the box needed
 
 
-def read_box(date8, hh, step, field, member, source):
+def read_box(refs, field, step, member, source):
     """One message -> the box (float32, 401 x 361, north to south), from a message prefix.
 
+    `refs` are the references committed to the virtual store (build_virtual_store):
+    (field, step, member) -> (object path, byte offset, byte length).
     The first request asks for the share this field needed last time plus 1.5 %; a short
     guess costs one more request, never a wrong value.
     """
-    param, level, _ = FIELDS[field]
-    path, refs = index(date8, hh, step, "oper" if member == 0 else "enfo",
-                       "sfc" if level is None else "pl", source)
-    off, length = refs[(param, level, member)]
+    path, off, length = refs[(field, step, member)]
     ny, nx = box_shape()
     need = _SHARE.get(field)
     frac = need + 0.015 if need else min(1.0, (90.0 - BOX["lat_min"]) / 180.0 * 1.35 + 0.03)
@@ -294,18 +299,96 @@ def read_box(date8, hh, step, field, member, source):
         msg += get(path, source, (off + len(msg), off + len(msg) + more - 1))
 
 
-def read_box_whole(date8, hh, step, field, member, source):
-    """The same box from the WHOLE message, decoded by gribberish (for the check)."""
-    import gribberish
-    param, level, _ = FIELDS[field]
-    path, refs = index(date8, hh, step, "oper" if member == 0 else "enfo",
-                       "sfc" if level is None else "pl", source)
-    off, length = refs[(param, level, member)]
-    msg = get(path, source, (off, off + length - 1))
-    K = grib_header(msg)
+def read_box_from_store(repo, refs, field, step, member, steps, source):
+    """The same box, read as the WHOLE message THROUGH the virtual store (Icechunk fetches
+    the referenced bytes, gribberish decodes them). Used by the check."""
+    import zarr
+    path, off, _ = refs[(field, step, member)]
+    K = grib_header(get(path, source, (off, off + 4095)))        # grid of the message
     j0, i0, j1 = box_offsets(K, box_shape()[0])
-    full = np.asarray(gribberish.parse_grib_message(msg, 0).data(), np.float32)
-    return full.reshape(K["nj"], K["ni"])[j0:j1, i0:i0 + box_shape()[1]]
+    arr = zarr.open_array(repo.readonly_session("main").store, path=field, mode="r")
+    for k in range(6):                       # AWS throttles bursts (SlowDown): retry
+        try:
+            full = np.asarray(arr[steps.index(step), member])
+            break
+        except Exception:                                     # noqa: BLE001
+            if k == 5:
+                raise
+            time.sleep(2 ** k + random.random())
+    return full[j0:j1, i0:i0 + box_shape()[1]]
+
+
+# ── the virtual Icechunk store (local only) ─────────────────────────────────
+GLOBAL_GRID = (1801, 3600)                    # ECMWF 0.1 deg: 90N..90S x 180W..179.9E
+
+
+def build_virtual_store(date8, hh, product, source, vd_dir):
+    """Build the run's virtual Icechunk store on local disk and return its references.
+
+    One array per cGAN field, (step, member, latitude, longitude), one chunk per GRIB2
+    message; each chunk is a REFERENCE (object, byte offset, length) into ECMWF's file,
+    taken from the .index files. No data is copied. The store is kept in vd_dir (never
+    published); the steps after this read the data through these references, and the
+    check reads messages through the store itself. A missing field or member stops the
+    run here, before anything is downloaded.
+    Returns (repo, refs) with refs[(field, step, member)] = (object path, offset, length).
+    """
+    import shutil
+
+    import icechunk as ic
+    import zarr
+    from gribberish.zarr.codec import GribberishCodec
+    steps = PRODUCTS[product]["steps"]
+    where = os.path.join(vd_dir, f"{date8}{hh}-{product}")
+    jobs = [(st, stream, kind) for st in steps for stream in ("enfo", "oper") for kind in ("sfc", "pl")]
+    with ThreadPoolExecutor(16) as ex:
+        list(ex.map(lambda j: index(date8, hh, *j, source), jobs))
+    refs = {}
+    for f, (param, level, _) in FIELDS.items():
+        for st in steps:
+            for m in MEMBERS:
+                path, idx = index(date8, hh, st, "oper" if m == 0 else "enfo",
+                                  "sfc" if level is None else "pl", source)
+                if (param, level, m) not in idx:
+                    raise RuntimeError(f"{f} member {m} +{st}h is not in {path[:-6]}.index")
+                refs[(f, st, m)] = (path,) + idx[(param, level, m)]
+    # the references point at the mirror the data come from: GCS, or AWS (early attempt)
+    prefix = "gs://ecmwf-open-data/" if source == "gcs" else "s3://ecmwf-forecasts/"
+    conts = {"s3://ecmwf-forecasts/": (ic.s3_store(region="eu-central-1", anonymous=True),
+                                       ic.s3_anonymous_credentials()),
+             "gs://ecmwf-open-data/": (ic.gcs_store(), ic.GcsCredentials.Anonymous())}
+    cfg = ic.RepositoryConfig.default()
+    for p, (st, _) in conts.items():
+        cfg.set_virtual_chunk_container(ic.VirtualChunkContainer(p, st))
+    auth = ic.containers_credentials({p: c for p, (_, c) in conts.items()})
+    shutil.rmtree(where, ignore_errors=True)  # rebuilt on every attempt
+    os.makedirs(vd_dir, exist_ok=True)
+    repo = ic.Repository.create(ic.local_filesystem_storage(where), cfg,
+                                authorize_virtual_chunk_access=auth)
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="w", zarr_format=3, attributes=dict(
+        title="ECMWF IFS ENS 0.1 deg, virtual store of the 14 cGAN fields (local, not published)",
+        run=f"{date8} {hh}z", product=PRODUCTS[product]["name"], references=prefix))
+    for name, values in (("step", steps), ("number", MEMBERS)):
+        a = root.create_array(name, shape=(len(values),), dtype="int32", dimension_names=[name])
+        a[:] = np.asarray(values, "int32")
+    for f, (param, level, units) in FIELDS.items():
+        zarr.create_array(session.store, name=f, shape=(len(steps), len(MEMBERS)) + GLOBAL_GRID,
+                          chunks=(1, 1) + GLOBAL_GRID, dtype="float32", fill_value=float("nan"),
+                          serializer=GribberishCodec(var=f), compressors=None, filters=None,
+                          dimension_names=["step", "number", "latitude", "longitude"],
+                          attributes={"grib_param": param, "level_hPa": level, "units": units})
+        specs = [ic.VirtualChunkSpec(index=[k, m, 0, 0], location=prefix + refs[(f, st, m)][0],
+                                     offset=refs[(f, st, m)][1], length=refs[(f, st, m)][2])
+                 for k, st in enumerate(steps) for m in MEMBERS]
+        rejected = session.store.set_virtual_refs(f, specs)
+        if rejected:
+            raise RuntimeError(f"{f}: {len(rejected)} references rejected by the store")
+    session.commit(f"{date8} {hh}z {product}: {len(refs)} references from the .index files")
+    print(f"VIRTUAL  {where}\n         local virtual Icechunk store, NOT published: {len(refs)} "
+          f"references ({len(FIELDS)} fields x {len(steps)} lead times x {len(MEMBERS)} members) "
+          f"on {prefix}; the steps below read the data through these references", flush=True)
+    return repo, refs
 
 
 def box_shape():
@@ -337,8 +420,9 @@ def to_cgan(x):
 
 
 # ── one product ─────────────────────────────────────────────────────────────
-def make(date8, hh, product, source, outdir, threads=THREADS, samples=8):
-    """Read, reduce, check and write one product. Returns the file name."""
+def make(date8, hh, product, source, outdir, vd_dir, threads=THREADS, samples=8):
+    """Build the virtual store, then read, reduce, check and write one product.
+    Returns the file name."""
     import netCDF4 as nc
     P = PRODUCTS[product]
     steps = P["steps"]
@@ -351,6 +435,7 @@ def make(date8, hh, product, source, outdir, threads=THREADS, samples=8):
     folder = os.path.join(outdir, P["folder"])
     os.makedirs(folder, exist_ok=True)
     out = os.path.join(folder, f"IFS_{date8}_{hh}Z.nc")
+    repo, refs = build_virtual_store(date8, hh, product, source, vd_dir)
     r = nc.Dataset(out + ".part", "w", format="NETCDF4")
     try:
         write_header(r, P, steps, h1900, str(init))
@@ -361,7 +446,7 @@ def make(date8, hh, product, source, outdir, threads=THREADS, samples=8):
         with ThreadPoolExecutor(threads) as ex:
             def submit(job):
                 f, s = job
-                ahead.append((job, [ex.submit(read_box, date8, hh, s, f, m, source) for m in MEMBERS]))
+                ahead.append((job, [ex.submit(read_box, refs, f, s, m, source) for m in MEMBERS]))
             for job in jobs[:6]:                       # 6 (field, step) blocks in flight
                 submit(job)
             nxt = 6
@@ -407,7 +492,7 @@ def make(date8, hh, product, source, outdir, threads=THREADS, samples=8):
             # 1e-3: at night GRIB packing noise of one quantum lowers the mean a little
             if np.any(np.diff(t) < -1e-3 * max(1.0, abs(t[-1]))):
                 problems.append(f"{f} decreases with lead time")
-        problems += exact_check(date8, hh, steps, source, samples)
+        problems += exact_check(repo, refs, date8, hh, steps, source, samples)
         if problems:
             raise RuntimeError("checks failed: " + "; ".join(problems))
         r.close()
@@ -420,18 +505,19 @@ def make(date8, hh, product, source, outdir, threads=THREADS, samples=8):
     return out
 
 
-def exact_check(date8, hh, steps, source, n):
-    """n random messages: the prefix read must equal the whole message, bit for bit."""
+def exact_check(repo, refs, date8, hh, steps, source, n):
+    """n random messages: the prefix read must equal the whole message read through the
+    virtual store, bit for bit."""
     rng = random.Random(int(date8 + hh))
     bad = []
     for _ in range(n):
         f, s, m = rng.choice(list(FIELDS)), rng.choice(steps), rng.choice(MEMBERS)
-        a = read_box(date8, hh, s, f, m, source)
-        b = read_box_whole(date8, hh, s, f, m, source)
+        a = read_box(refs, f, s, m, source)
+        b = read_box_from_store(repo, refs, f, s, m, steps, source)
         same = np.array_equal(a, b, equal_nan=True)
         print(f"  check {f:5s} +{s:3d}h m{m:<2d} {'equal' if same else 'DIFFERENT'}")
         if not same:
-            bad.append(f"{f} +{s}h m{m} prefix read != whole message")
+            bad.append(f"{f} +{s}h m{m} prefix read != whole message via the store")
     return bad
 
 
@@ -455,7 +541,8 @@ def write_header(r, P, steps, h1900, init):
                      "j+1, then mean/sd over members; the last index is NaN")
     r.frame = ("TF cGAN frame 384x352, -13.65..24.65N 19.15..54.25E: mean of the "
                "4 surrounding 0.1 deg points")
-    r.read_method = "prefix of each GRIB2 message by HTTP range request (byte ranges from the .index), libaec"
+    r.read_method = ("prefix of each GRIB2 message by HTTP range request, through the references "
+                     "of a local virtual Icechunk store built from the .index files; libaec")
     r.workflow = "cGAN_tutorial/ifs-0p1-gik/compact/sewaa_ifs.py"
     attrs = {
         "title": f"ECMWF IFS ENS 0.1 deg ensemble mean and sd over East Africa, SEWAA cGAN {acc} input",
@@ -468,9 +555,10 @@ def write_header(r, P, steps, h1900, init):
                             "published under the Creative Commons Attribution 4.0 International "
                             "licence (CC BY 4.0); ECMWF accepts no liability for this derived product."),
         "license": "CC BY 4.0 (derived from ECMWF open data, https://creativecommons.org/licenses/by/4.0/)",
-        "method": ("grib-index-kerchunk (GIK): the byte range of each GRIB2 message comes from the "
-                   "run's .index files, with no data copied; for each needed field and member, one HTTP "
-                   "range request reads only the prefix of the message that holds the East Africa rows "
+        "method": ("grib-index-kerchunk (GIK): a virtual Icechunk store of the run is built locally from "
+                   "the GRIB2 .index files, with no data copied; through its references, for each needed "
+                   "field and member, one HTTP range request reads only the prefix of the message that "
+                   "holds the East Africa rows "
                    "(CCSDS-packed, decoded with libaec), checked bit-exact against whole messages. "
                    "Ensemble mean and sample sd (ddof 1) over the 51 members are taken on the native "
                    "0.1 deg grid, then put on the 384 x 352 cGAN frame (mean of the 4 surrounding "
@@ -549,6 +637,9 @@ def main():
                     help=f"skip if gs://{BUCKET} has the file, else make it and upload create-only")
     ap.add_argument("--source", choices=["auto", "gcs", "aws"], default="auto",
                     help="auto (default): GCS when it has the data, else an early attempt on AWS")
+    ap.add_argument("--vd-dir", default=os.path.join(HERE, "virtual-store"),
+                    help="where the local virtual Icechunk store of each run is kept "
+                         "(default: virtual-store/ next to this script; never published)")
     ap.add_argument("--threads", type=int, default=THREADS)
     a = ap.parse_args()
     if len(a.run) != 10 or a.run[8:] not in ("00", "06", "12", "18"):
@@ -572,7 +663,7 @@ def main():
         return 11
     print(f"MAKE     {tag}: from {'Google Cloud' if source == 'gcs' else 'AWS (early attempt)'}")
     try:
-        path = make(date8, hh, a.product, source, a.outdir, a.threads)
+        path = make(date8, hh, a.product, source, a.outdir, a.vd_dir, a.threads)
     except Exception as e:                                    # noqa: BLE001
         if source == "auto" and a.source == "auto":
             print(f"LATER    {tag}: early attempt from AWS failed ({str(e)[:120]}); "

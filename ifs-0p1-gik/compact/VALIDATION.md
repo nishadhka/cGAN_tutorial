@@ -1,6 +1,6 @@
 # Validation of the compact version (2026-12-08)
 
-`sewaa_ifs.py` re-implements, in one file and without any Icechunk store, what the full pipeline in the parent folder does:
+`sewaa_ifs.py` re-implements, in one file, what the full pipeline in the parent folder does. Since the second version, it first builds a local virtual Icechunk store of the run (references only, `virtual-store/<run>-<product>/`, never published) and reads through its references; there is no realized store. The pipeline it replaces:
 - `daily_sewaa.sh` → `run_local.sh`;
 - step1, the virtual store;
 - step4, the realized store, with `cgan_dag.py`;
@@ -32,6 +32,14 @@ Each run was made with `sewaa_ifs.py` (Google Cloud as the source) and compared 
 | 20261205 00z | 24h | 556 s | 32/32 variables identical |
 | 20261123 00z | 24h | 549 s | 32/32 variables identical |
 
+These 9 runs were made by the first version, which read the byte ranges straight from the `.index` files. The second version builds the local virtual store first and checks by reading 8 messages whole through it. It was re-checked in a clean environment:
+
+| Run | Product | Time to make | Peak memory | Virtual store | Checks through the store | Result |
+|---|---|---|---|---|---|---|
+| 20261207 06z | 6h | 96 s | — | 148 KB, 3,570 references | 8/8 equal | 32/32 variables identical |
+| 20261130 12z | 6h | 91 s | 1.36 GB | 156 KB | 8/8 equal | 32/32 variables identical |
+| 20261207 00z | 24h | 439 s | 1.88 GB | 472 KB, 21,420 references | 8/8 equal | 32/32 variables identical |
+
 That covers the 6h file at all four run times (00, 06, 12, 18z) and three 24h files. Every run also passed the script's own checks:
 - 8 random messages read whole (gribberish) equal the prefix read exactly;
 - all values finite;
@@ -44,13 +52,13 @@ Only the global attributes differ, on purpose: `workflow`, `read_method`, `histo
 
 | | Full pipeline (parent folder) | Compact |
 |---|---|---|
-| Files the hourly run uses | 17 (scripts and the modules they import), ~4,000 lines | 2, ~650 lines |
-| Python packages | icechunk, zarr, xarray, pandas, pyarrow, frisky, gribberish, imagecodecs, netCDF4, boto3, google-cloud-storage | numpy, netCDF4, imagecodecs, gribberish, google-cloud-storage |
-| Installed environment | 538 MB | 216 MB |
+| Files the hourly run uses | 17 (scripts and the modules they import), ~4,000 lines | 2, ~750 lines |
+| Python packages | icechunk, zarr, xarray, pandas, pyarrow, frisky, gribberish, imagecodecs, netCDF4, boto3, google-cloud-storage | numpy, netCDF4, imagecodecs, gribberish, icechunk, zarr, google-cloud-storage |
+| Installed environment | 538 MB | 272 MB |
 | 6h file | ~120 s | ~110 s |
 | 24h file | ~400–600 s | ~550 s |
-| Peak memory, 24h file | 4.5–5.4 GB | 1.85 GB (measured, clean environment, 534 s) |
-| Disk while running, 24h file | 2.8 GB (two Icechunk stores) | only the NetCDF (~270 MB) |
+| Peak memory, 24h file | 4.5–5.4 GB | 1.88 GB (measured, clean environment, 439 s) |
+| Disk while running, 24h file | 2.8 GB (a virtual and a realized Icechunk store) | the NetCDF (~270 MB) + the virtual store (~0.5 MB, kept) |
 
 ## Other paths tested
 

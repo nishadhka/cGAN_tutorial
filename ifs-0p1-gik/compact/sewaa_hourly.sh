@@ -13,6 +13,8 @@
 # Settings (environment, or the env file the systemd service reads):
 #   PY                 the Python with requirements.txt installed (default: python3)
 #   OUTDIR             where the NetCDFs are written (default: ./nc next to this script)
+#   VD_DIR             where each run's local virtual Icechunk store is kept (default:
+#                      ./virtual-store next to this script; references only, never published)
 #   KEEP_DAYS          local NetCDFs older than this are deleted (default 30)
 #   LOOKBACK_H         how far back to look for runs (default 48)
 #   GOOGLE_APPLICATION_CREDENTIALS   key file with write access to the bucket
@@ -23,7 +25,8 @@ set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 PY=${PY:-python3}
 OUTDIR=${OUTDIR:-$D/nc}
-mkdir -p "$OUTDIR"
+VD_DIR=${VD_DIR:-$D/virtual-store}     # the local virtual Icechunk stores (sewaa_ifs.py --vd-dir)
+mkdir -p "$OUTDIR" "$VD_DIR"
 
 # one at a time: a firing that finds the previous one still running exits
 exec 9>"$OUTDIR/.sewaa_hourly.lock"
@@ -41,7 +44,7 @@ echo "################ $(date -u +%FT%TZ) runs ${RUNS[0]} .. ${RUNS[-1]}"
 rc=0
 for run in "${RUNS[@]}"; do
   for product in 6h $([ "${run:8:2}" = 00 ] && echo 24h); do
-    "$PY" "$D/sewaa_ifs.py" "$run" --product "$product" --outdir "$OUTDIR" --upload
+    "$PY" "$D/sewaa_ifs.py" "$run" --product "$product" --outdir "$OUTDIR" --vd-dir "$VD_DIR" --upload
     case $? in
       0|10|11|12) ;;        # made / already there / not published yet / AWS throttled
       *) echo "!!!! $run $product FAILED"; rc=1 ;;
@@ -49,8 +52,11 @@ for run in "${RUNS[@]}"; do
   done
 done
 
-# local copies are not needed once the run is old: the bucket has the operational file
+# local copies are not needed once the run is old: the bucket has the operational file;
+# the local virtual stores (one per run and product, references only) likewise
 find "$OUTDIR" -name 'IFS_*Z.nc' -mtime +"${KEEP_DAYS:-30}" -print -delete | sed 's/^/removed old /'
+find "$VD_DIR" -mindepth 1 -maxdepth 1 -type d -mtime +"${KEEP_DAYS:-30}" -print \
+  -exec rm -rf {} + 2>/dev/null | sed 's/^/removed old virtual store /'
 
 if [ "${VD_PUBLISH:-0}" = 1 ]; then
   echo "################ virtual store (source.coop)"

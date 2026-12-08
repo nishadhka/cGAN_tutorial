@@ -6,11 +6,19 @@ Two scripts make the input files that ICPAC's operational cGAN rainfall forecast
 |---|---|
 | `sewaa_ifs.py` | makes **one** file: `python sewaa_ifs.py 2026120800 --product 6h` |
 | `sewaa_hourly.sh` | runs once an hour, calls `sewaa_ifs.py` for every run of the last 48 h |
-| `requirements.txt` | the five Python packages needed |
+| `requirements.txt` | the seven Python packages needed |
 | `systemd/` | the hourly timer, for a Linux machine |
 | `tools/compare_nc.py` | compares two files variable by variable (to test a change) |
 
-No cluster, no Dask, no database and no intermediate files: one Python process, under 2 GB of memory (1.85 GB measured for the 24h file), a few hundred MB of disk.
+No cluster, no Dask and no database: one Python process, under 2 GB of memory (1.88 GB measured for the 24h file), a few hundred MB of disk.
+
+> **⚠ A virtual Icechunk store is created on your disk for every file made.**
+> Before downloading anything, `sewaa_ifs.py` builds a *virtual* Icechunk store of the run in `virtual-store/<run>-<product>/`, next to the script (change it with `--vd-dir`).
+> - **What's in it:** for each of the 14 fields, each lead time and each of the 51 members, a *reference* (which ECMWF file, at which byte, how long) to the GRIB2 message, taken from ECMWF's `.index` files. It holds no weather data, about 150 KB (6h) to 500 KB (24h).
+> - **How it's used:** all the next steps work from it. The download reads each message through its reference, and the final check reads 8 messages whole *through the store* and compares them with the download.
+> - **If it can't be built** (a field or member missing from ECMWF's index), the run stops there with an error, before anything is downloaded.
+> - **It stays on your machine:** nothing is published. The hourly script deletes stores older than `KEEP_DAYS` (30 days). You can delete the folder at any time; it's rebuilt on the next run.
+> - **You can open it** to inspect it, as shown in §5.
 
 ## 1. Install (once)
 
@@ -19,7 +27,7 @@ You need Linux (or macOS), Python 3.11 or newer, and internet access.
 ```bash
 cd cGAN_tutorial/ifs-0p1-gik/compact
 python3 -m venv .venv                      # a private Python for this folder
-.venv/bin/pip install -r requirements.txt  # numpy, netCDF4, imagecodecs, gribberish, google-cloud-storage
+.venv/bin/pip install -r requirements.txt  # numpy, netCDF4, imagecodecs, gribberish, icechunk, zarr, google-cloud-storage
 ```
 
 If your system Python is older than 3.11, install a newer one first. For example, with [uv](https://docs.astral.sh/uv/): `uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt`.
@@ -34,13 +42,13 @@ If your system Python is older than 3.11, install a newer one first. For example
 - `--product 6h` makes the 6-hourly file, with lead times +30 to +54 h, from any run.
 - `--product 24h` makes the 7-day file, with lead times +0 to +174 h, from a 00z or 12z run.
 
-The file appears as `nc/cgan-ifs-6h-ens/IFS_20261208_00Z.nc` (6h) or `nc/cgan-ifs-7d-ens/IFS_20261208_00Z.nc` (24h). A 6h file takes about 2 minutes and a 24h file about 7–10 minutes; most of that is waiting for downloads.
+It first builds the local virtual store, `virtual-store/2026120800-6h/`, and prints a `VIRTUAL` line saying so. The file then appears as `nc/cgan-ifs-6h-ens/IFS_20261208_00Z.nc` (6h) or `nc/cgan-ifs-7d-ens/IFS_20261208_00Z.nc` (24h). A 6h file takes about 2 minutes and a 24h file about 7–10 minutes; most of that is waiting for downloads.
 
 The output tells you what happened:
 
 | Line | Meaning | Exit status |
 |---|---|---|
-| `MAKE … from Google Cloud`, then `wrote …` | made | 0 |
+| `MAKE … from Google Cloud`, `VIRTUAL …` (the local store), then `wrote …` | made | 0 |
 | `SKIP … already in gs://cgan-cloud-run` | (with `--upload`) SEWAA has the file already | 10 |
 | `WAIT … not published yet` | ECMWF has not released the last lead time yet; try later | 11 |
 | `LATER … early attempt from AWS failed` | AWS was busy; it will use Google Cloud next time | 12 |
@@ -91,11 +99,14 @@ Without systemd, a crontab line does the same: `15 * * * * cd /path/compact && P
 
 ## 5. How it works
 
-For each of the **14 fields** the cGAN needs, each lead time and each of the **51 members**, `sewaa_ifs.py`:
+This is the "grib-index-kerchunk" idea.
 
-1. **Finds the byte range.** It looks up where the GRIB2 message sits inside ECMWF's file, using the small `.index` file published next to it. This is the "grib-index-kerchunk" idea.
-2. **Downloads only the start of the message.** One HTTP range request fetches the first part, which holds the rows from 90°N down to 15°S. About 60 % of the message, instead of whole files of several GB.
-3. **Decodes it** with libaec and cuts out the East Africa box (15°S–25°N, 19–55°E).
+1. **It builds the virtual Icechunk store** (local, see the caution at the top). It reads the small `.index` files ECMWF publishes next to each GRIB2 file, and writes one reference per message into `virtual-store/<run>-<product>/`: 14 fields × the lead times × 51 members (3,570 references for 6h, 21,420 for 24h).
+
+Then, for each of those messages, through its reference in the store:
+
+2. **It downloads only the start of the message.** One HTTP range request fetches the first part, which holds the rows from 90°N down to 15°S. About 60 % of the message, instead of whole files of several GB.
+3. **It decodes it** with libaec and cuts out the East Africa box (15°S–25°N, 19–55°E).
 
 Then, field by field:
 - **Ensemble mean and standard deviation** over the 51 members, on the 0.1° grid. The standard deviation is the sample one, `ddof=1`.
@@ -103,10 +114,22 @@ Then, field by field:
 - **tp, cp and ssr** are turned into 6-hour increments first.
 
 Before writing, it checks:
-- 8 random messages read whole equal the partial read **exactly**;
+- 8 random messages, read whole **through the virtual store** (Icechunk fetches the bytes, gribberish decodes them), equal the partial read **exactly**;
 - every value is finite;
 - the members differ;
 - accumulated fields never decrease.
+
+**Opening a virtual store** (for the curious):
+
+```python
+import icechunk, zarr
+repo = icechunk.Repository.open(icechunk.local_filesystem_storage("virtual-store/2026120800-6h"))
+g = zarr.open_group(repo.readonly_session("main").store, mode="r")
+print(g.attrs.asdict(), list(g.array_keys()))    # run, product, the 14 fields + step, number
+print(g["tp"].shape)                              # (lead times, 51 members, 1801, 3600)
+```
+
+Reading a value, such as `g["t2m"][0, 0]`, downloads that whole message from ECMWF through its reference. To do that, open the repository with the anonymous credentials used in `build_virtual_store()`.
 
 The 14 fields:
 
