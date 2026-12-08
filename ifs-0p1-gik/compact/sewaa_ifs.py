@@ -208,7 +208,7 @@ def catalogue(date8, hh, steps, source):
     """Every reference of the run at these lead times, from the .index files:
     {(levtype, param): {(step, member, level): (object path, offset, length)}}."""
     jobs = [(st, stream, kind) for st in steps for stream in ("enfo", "oper") for kind in ("sfc", "pl")]
-    with ThreadPoolExecutor(16) as ex:
+    with ThreadPoolExecutor(16 if source == "gcs" else 4) as ex:   # AWS throttles bursts
         out = list(ex.map(lambda j: (j, index(date8, hh, *j, source)), jobs))
     cat = {}
     for (st, stream, _), (path, idx) in out:

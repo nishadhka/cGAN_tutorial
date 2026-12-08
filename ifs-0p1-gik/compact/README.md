@@ -9,6 +9,7 @@ Two scripts make the input files that ICPAC's operational cGAN rainfall forecast
 | `requirements.txt` | the seven Python packages needed |
 | `systemd/` | the hourly timer, for a Linux machine |
 | `tools/compare_nc.py` | compares two files variable by variable (to test a change) |
+| `RUNBOOK_20261207.md` | one full day (2026-12-07): the command for every file, Google Cloud and AWS, and the results |
 
 No cluster, no Dask and no database: one Python process, about 2 GB of memory (2.13 GB measured for the 24h file).
 
