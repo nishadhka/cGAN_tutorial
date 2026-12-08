@@ -1,6 +1,37 @@
 # Validation of the compact version (2026-12-08)
 
-## Current version: one virtual store for all runs, a realized store, then the NetCDF
+## Current version: a new virtual store per file, one bucket, the vendored checks
+
+For every file, `sewaa_ifs.py`:
+1. **builds a new local virtual Icechunk store** in the grib-index-kerchunk layout (`0p1/<HH>z`, one array per parameter, one chunk per GRIB2 message). It holds every parameter and level for the run, up to the file's last lead time, with all references on one bucket chosen before running (`ECMWF_BUCKET`, default `gcs`);
+2. **checks the store as the vendored code does:** coordinates, members even, and read-back of 9 messages of any parameter against a direct decode;
+3. **realizes the 14 cGAN fields** through it;
+4. **checks 8 messages read whole through the store** against the realized store;
+5. **writes the NetCDF** from the realized store;
+6. **removes both stores.**
+
+### Full day 20261207 (clean environment, `ECMWF_BUCKET=gcs`)
+
+| Run | Product | Time | Peak memory | References | Coordinates | Members even | Read-back through the store | Realized = whole messages | Stores left | vs the full pipeline |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 00z | 6h | 135 s | 1.52 GB | 171,782 | ✓ | ✓ | 9/9 | 8/8 | none | **32/32 variables identical** ¹ |
+| 00z | 24h | 537 s | 2.13 GB | 488,217 | ✓ | ✓ | 9/9 | 8/8 | none | **32/32 identical** |
+| 06z | 6h | 111 s | 1.50 GB | 171,782 | ✓ | ✓ | 9/9 | 8/8 | none | **32/32 identical** |
+| 12z | 6h | 111 s | 1.53 GB | 171,782 | ✓ | ✓ | 9/9 | 8/8 | none | **32/32 identical** ¹ |
+| 18z | 6h | 111 s | 1.45 GB | 171,782 | ✓ | ✓ | 9/9 | 8/8 | none | **32/32 identical** |
+
+¹ The timer never made 00z and 12z 6h for this day, because Oxford delivered them. So reference files were made with the full pipeline in the parent folder (`run_local.sh`, `PRODUCTS=jurre-6h MAX_STEP=54`, both `VERDICT PASS`). The other three references are the files the timer made at the time.
+
+The read-back picks of the 24h store show the spread of the check:
+```
+sfc/tcrw m0 +0h  equal      sfc/mucape m0 +174h  equal    sfc/sve m50 +0h  equal     sfc/u10 m50 +174h  equal
+pl/gh400 m0 +0h  equal      pl/v500 m0 +174h  equal       pl/v50 m50 +0h  equal      pl/r250 m50 +174h  equal
+sol/sot2 m50 +174h  equal
+```
+
+## Earlier versions
+
+### One virtual store for all runs (superseded the same day)
 
 `sewaa_ifs.py` now follows the grib-index-kerchunk layout:
 1. **The run goes into ONE local virtual Icechunk store for all runs** (`virtual-store/ecmwf-ifs-0p1-vd`). It uses groups `0p1/<HH>z`, a time axis by append, and manifests split per run. It holds every parameter and level (surface, 14 pressure levels, 4 soil layers) and all 51 members. A run goes in partly first (up to the file's last lead time) and is completed later (`--complete`). Each run's references point at one bucket (`references_on`), and can be re-pointed (`--repoint`, or automatically when AWS throttles).
@@ -32,8 +63,6 @@ The store's commit history after these tests, newest first:
 ```
 
 The automatic switch from AWS to Google, and a read through the store failing with `SlowDown` while pointed at AWS, were tested on the previous version (below). The switch logic is the same; only where the references live changed.
-
-## Earlier versions
 
 ### Files compared (first and second versions)
 
@@ -87,8 +116,8 @@ Only the global attributes differ, on purpose: `workflow`, `read_method`, `histo
 | Installed environment | 538 MB | 272 MB |
 | 6h file | ~120 s | ~110 s |
 | 24h file | ~400–600 s | ~550 s |
-| Peak memory, 24h file | 4.5–5.4 GB | 2.00 GB (current version) |
-| Disk while running, 24h file | 2.8 GB (a virtual and a realized Icechunk store) | 2.45 GB realized store (removed after) + the NetCDF (~270 MB); the one virtual store grows ~50–80 MB/day |
+| Peak memory, 24h file | 4.5–5.4 GB | 2.13 GB (current version) |
+| Disk while running, 24h file | 2.8 GB (a virtual and a realized Icechunk store) | ~2.5 GB for the two stores (both removed after) + the NetCDF (~270 MB); nothing kept between runs |
 
 ### Other paths tested
 
