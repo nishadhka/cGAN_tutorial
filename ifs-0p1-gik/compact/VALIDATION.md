@@ -1,22 +1,41 @@
 # Validation of the compact version (2026-12-08)
 
-`sewaa_ifs.py` re-implements, in one file, what the full pipeline in the parent folder does. Since the second version, it first builds a local virtual Icechunk store of the run (references only, `virtual-store/<run>-<product>/`, never published) and reads through its references; there is no realized store. The pipeline it replaces:
-- `daily_sewaa.sh` → `run_local.sh`;
-- step1, the virtual store;
-- step4, the realized store, with `cgan_dag.py`;
-- step5, the checks;
-- step6, the SEWAA NetCDF.
+## Current version: one virtual store for all runs, a realized store, then the NetCDF
 
-The reading, decoding and arithmetic are the same code in the same order:
-- the prefix read and libaec decode;
-- float64 before any arithmetic;
-- mean and sample SD (`ddof=1`) over the 51 members on the native 0.1° window;
-- the 4-point mean onto 384 × 352;
-- 6 h increments for tp, cp and ssr.
+`sewaa_ifs.py` now follows the grib-index-kerchunk layout:
+1. **The run goes into ONE local virtual Icechunk store for all runs** (`virtual-store/ecmwf-ifs-0p1-vd`). It uses groups `0p1/<HH>z`, a time axis by append, and manifests split per run. It holds every parameter and level (surface, 14 pressure levels, 4 soil layers) and all 51 members. A run goes in partly first (up to the file's last lead time) and is completed later (`--complete`). Each run's references point at one bucket (`references_on`), and can be re-pointed (`--repoint`, or automatically when AWS throttles).
+2. **The 14 cGAN fields are realized** through the virtual store's references into a local realized Icechunk store, as the parent folder's step4 does.
+3. **8 random messages read whole through the virtual store must equal the realized store exactly.**
+4. **The NetCDF is written from the realized store,** as the parent folder's step6 does. The realized store is then removed.
 
-So the files should be identical, not just close.
+All tests below used one store (`/srv/state/ifs0p1/work/compact-v4`), in a clean environment built from `requirements.txt`:
 
-## Files compared
+| Test | Result |
+|---|---|
+| 6h 20261207 06z | run added at `0p1/06z` time index 0, lead times 0–54 h, 171,782 references; realized (70 blocks); 8/8 checks through the virtual store; 88 s; **32/32 variables identical** to the full pipeline's file |
+| 6h 20261205 06z | same group, time index 1; 92 s; **32/32 identical** |
+| 24h 20261207 00z | `0p1/00z` time index 0, lead times 0–174 h, 488,217 references (61 parameters); realized (420 blocks, 397 s); 8/8 checks; 461 s in all; peak memory 2.00 GB; realized store 2.45 GB at most, removed after; **32/32 identical** |
+| `--complete` 20261207 06z | same time index extended from 0–54 h to 0–144 h (443,012 references) |
+| `--repoint aws`, then `--repoint gcs`, on 20261207 06z | all 443,012 references moved each way, one commit each |
+| `sewaa_hourly.sh 2026120500 2026120506` (real bucket, read only) | `SKIP` for the 3 files (Oxford's in `gs://cgan-cloud-run`); `--complete` added 20261205 00z in full (0–360 h, 768,488 references, time index 1) and extended 20261205 06z to 0–144 h; store 46 → 72 MB |
+
+The store's commit history after these tests, newest first:
+```
+0p1/06z 20261205 (time index 1): lead times 0..144 h on gs://ecmwf-open-data/, 443012 references
+0p1/00z 20261205 (time index 1): lead times 0..360 h on gs://ecmwf-open-data/, 768488 references
+0p1/00z 20261207 (time index 0): lead times 0..174 h on gs://ecmwf-open-data/, 488217 references
+0p1/06z 20261207 (time index 0): re-pointed from s3://ecmwf-forecasts/ to gs://ecmwf-open-data/, 443012 references
+0p1/06z 20261207 (time index 0): re-pointed from gs://ecmwf-open-data/ to s3://ecmwf-forecasts/, 443012 references
+0p1/06z 20261207 (time index 0): lead times 0..144 h on gs://ecmwf-open-data/, 443012 references
+0p1/06z 20261205 (time index 1): lead times 0..54 h on gs://ecmwf-open-data/, 171782 references
+0p1/06z 20261207 (time index 0): lead times 0..54 h on gs://ecmwf-open-data/, 171782 references
+```
+
+The automatic switch from AWS to Google, and a read through the store failing with `SlowDown` while pointed at AWS, were tested on the previous version (below). The switch logic is the same; only where the references live changed.
+
+## Earlier versions
+
+### Files compared (first and second versions)
 
 Each run was made with `sewaa_ifs.py` (Google Cloud as the source) and compared with the file the full pipeline had made for the same run (`/srv/state/ifs0p1/nc9`), using `tools/compare_nc.py`. That compares all 28 data variables and the 4 coordinates, bit for bit.
 
@@ -59,19 +78,19 @@ That covers the 6h file at all four run times (00, 06, 12, 18z) and three 24h fi
 
 Only the global attributes differ, on purpose: `workflow`, `read_method`, `history`, and the `method` text, which no longer mentions a virtual store. The old files also have `source_store`, `source_snapshot` and the two `virtual_store` attributes, which have no meaning without a store. SEWAA's inference reads only the variables and `cgan_product`.
 
-## Resources
+### Resources
 
 | | Full pipeline (parent folder) | Compact |
 |---|---|---|
-| Files the hourly run uses | 17 (scripts and the modules they import), ~4,000 lines | 2, ~870 lines |
+| Files the hourly run uses | 17 (scripts and the modules they import), ~4,000 lines | 2, ~1,000 lines |
 | Python packages | icechunk, zarr, xarray, pandas, pyarrow, frisky, gribberish, imagecodecs, netCDF4, boto3, google-cloud-storage | numpy, netCDF4, imagecodecs, gribberish, icechunk, zarr, google-cloud-storage |
 | Installed environment | 538 MB | 272 MB |
 | 6h file | ~120 s | ~110 s |
 | 24h file | ~400–600 s | ~550 s |
-| Peak memory, 24h file | 4.5–5.4 GB | 2.06 GB (third version; 1.88 GB with the 14-field store) |
-| Disk while running, 24h file | 2.8 GB (a virtual and a realized Icechunk store) | the NetCDF (~270 MB) + the virtual store (9.7 MB, kept) |
+| Peak memory, 24h file | 4.5–5.4 GB | 2.00 GB (current version) |
+| Disk while running, 24h file | 2.8 GB (a virtual and a realized Icechunk store) | 2.45 GB realized store (removed after) + the NetCDF (~270 MB); the one virtual store grows ~50–80 MB/day |
 
-## Other paths tested
+### Other paths tested
 
 - **The driver, against the real bucket, read only.** `sewaa_hourly.sh 2026120700 2026121000` printed `SKIP` for both 20261207 00z files (already in `gs://cgan-cloud-run`) and `WAIT` for 20261210 00z (not published).
 - **The create-only upload, on a scratch path in `gs://sewaa-cgan-input-0p1-open-data`.** The first upload printed `UPLOADED` with the metadata `source=ecmwf-open-data-gik`. The second was refused (`PRESENT`), so an existing file is never replaced. The test object was deleted afterwards.
