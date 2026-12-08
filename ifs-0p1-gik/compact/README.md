@@ -170,12 +170,50 @@ Make a file with your changed script, then compare it with one made before:
 
 `32/32 variables identical` means nothing changed in the numbers. The compact version gives files identical to the full pipeline in the parent folder (`compact/VALIDATION.md`).
 
-## 7. Differences from grib-index-kerchunk and the parent folder
+## 7. Differences from the vendored grib-index-kerchunk code
 
-- **The virtual store has the same layout** as grib-index-kerchunk's ECMWF builder (groups `0p1/<HH>z`, a time axis by append, manifests split per run, shortName array names, `2t` → `t2m`) but is written by `sewaa_ifs.py` itself. Two additions:
-  - the soil parameters keep their 4 layers (`soilLayer`), where grib-index-kerchunk keeps one;
-  - both buckets are registered, with the bucket recorded per run.
-- **The store is local and not published.** The parent folder's `vd_append_publish.sh` keeps a separate public store on source.coop.
-- **The realized store and the NetCDF** follow the parent folder's step4 and step6, with the same arithmetic, so the files are identical.
+The virtual store is written by `sewaa_ifs.py` itself, not by grib-index-kerchunk's builder. The reference point is the vendored code in the parent folder: `../step1_build_virtual.py` and `../build_ecmwf_icechunk.py` (from `grib-index-kerchunk/ecmwf/gcs-source/index_to_icechunk.py` and `ecmwf/icechunk-par/build_ecmwf_icechunk.py`) and `../grids.py`.
+
+**The same as the vendored code:**
+
+| | |
+|---|---|
+| Groups | `0p1/00z`, `0p1/06z`, `0p1/12z`, `0p1/18z`; time axis grown by append (`time_mode = "append"`) |
+| Coordinates | `time` int64 hours since 1970-01-01; `number` int16 (0 = control); `step` int32, 85 lead times for 00z/12z and 49 for 06z/18z; `isobaricInhPa` the 14 levels 10–1000 hPa; `latitude` 90 → −90 and `longitude` −180 → 179.9 at 0.1° |
+| Data arrays | one per parameter, named by shortName (`2t` → `t2m`, `10u` → `u10`, `10v` → `v10`, `_sfc` suffix if the name is also on pressure levels); surface `(time, number, step, latitude, longitude)`, pressure levels `(…, step, isobaricInhPa, …)`; one chunk per GRIB2 message; `GribberishCodec`, no compression, NaN fill |
+| References | from the `.index` files; the control from `oper`, members 1–50 from `enfo`; a duplicate key keeps the last line |
+| Repository | both buckets registered as virtual chunk containers (`s3://ecmwf-forecasts/`, `gs://ecmwf-open-data/`; the vendored step1 already did this); manifests split along `time`, one run per manifest |
+| Partial run | written on the run's full lead-time axis, the rest left empty (as `step1 --max-step`) |
+
+**Changed:**
+
+| | Vendored code | `sewaa_ifs.py` |
+|---|---|---|
+| Soil parameters `sot`, `vsw` | the 4 soil levels share one key, so only the **last** line of the `.index` (layer 4) is kept, silently | kept as 4 layers: arrays get a `soilLayer` dimension, and each group a `soilLayer` coordinate. 5,814 more references per 6h run. A reader expecting the vendored 5-D shape for these two arrays sees 6-D |
+| A run already in the group | refused: `already in group` (append mode) | **re-written at its own time index**: to extend a partial run to the complete one (`--complete`), or to re-point it to the other bucket. The vendored workflow needed separate throwaway "early" stores for partial runs |
+| Which bucket a run points at | not recorded; references are `gs://` (the parent's `--refs-on aws` was only for throwaway early stores) | recorded per run in the group attributes (`references_on`: date → bucket), with `steps_written` (date → last lead time written). Re-pointing (`--repoint`, or automatic when AWS throttles) re-writes the run's references as a new commit |
+| Array attributes | `grib_shortName` | `grib_shortName` and `levtype` |
+| Grid, lead times, levels | read from `grids.py` and `build_ecmwf_icechunk.py` (single source of truth) | the same values, written as constants at the top of `sewaa_ifs.py`. If grib-index-kerchunk ever changes them, the two must be brought back in step by hand |
+| `.index` reads | GCS (the parent's copy also does GCS-first with AWS fallback and skips GCS's cache) | GCS, or AWS first for an early attempt; GCS's cache is skipped |
+| Concurrent writers | not guarded | a lock file (`ecmwf-ifs-0p1-vd.lock`) around every write |
+| Commit messages | `0p1/06z 20261115: 51 members, N refs from .index on GCS (time index i)` | `0p1/06z 20261115 (time index i): lead times 0..54 h on gs://…, N references`, or `…re-pointed from s3://… to gs://…` |
+
+**Checks of the vendored code not carried over:**
+
+| Vendored check | In `sewaa_ifs.py` |
+|---|---|
+| step1 `--verify`: 24 (8 in the daily run) random chunks of **any** parameter, read through the store, compared with a direct decode, right after writing | 8 random messages of the **14 cGAN fields**, read through the store and compared with the realized store, after realization. Other parameters' references are not read back |
+| "members uneven": every perturbed member must have the same number of references, for all parameters | only the 14 cGAN fields must be complete for all 51 members, at the file's lead times |
+| `check_coords`: refuse to append into a group whose latitude/longitude disagree with `grids.py`, and `step` axis equal | not checked: the group's coordinates are written once, when the group is created |
+
+**Not supported** (in the vendored code, not here):
+- a preallocated time axis (`--create-schema`, `time_mode = "preallocated"`);
+- the parity check against stage-1 pars (`--parity-pars`);
+- stores on GCS or S3 (only a local directory here);
+- eras other than 0.1° (0p25, 0p4-beta).
+
+**The realized store and the NetCDF** follow the parent folder's step4 and step6, with the same arithmetic, so the files are identical. The realized store has no `time` coordinate array (step4 writes one), and its attributes differ.
+
+**Publishing:** the store here is local and not published. The parent folder's `vd_append_publish.sh` keeps a separate public store on source.coop, written by the vendored code.
 
 *Data: ECMWF open data, CC BY 4.0. "Contains ECMWF open data. Source: www.ecmwf.int." · ICPAC, SEWAA / ACRIFI*
