@@ -13,11 +13,15 @@ What it does, in order (the "grib-index-kerchunk" method):
                or, as an early attempt, on AWS? If neither: stop, try again later
   3. virtual   ** a VIRTUAL ICECHUNK STORE of the run is built on local disk **, in
      store     virtual-store/<run>-<product>/ next to this script (--vd-dir), from the GRIB2
-               .index files: for each of the 14 fields, lead times and 51 members, a
-               reference (file, byte offset, length) to the GRIB2 message. No data is
-               copied, and it is NOT published. A missing field or member stops here
-  4. read      through those references: ONE HTTP range request per message for its first
-               part, which holds the East Africa rows, decoded with libaec
+               .index files: a reference (file, byte offset, length) to EVERY message of
+               the run up to the product's last lead time, all parameters and levels
+               (~172,000 for 6h). No data is copied, and it is NOT published. The store
+               records which bucket its references point at (gs://ecmwf-open-data, or
+               s3://ecmwf-forecasts for an early attempt); if AWS throttles, the store is
+               re-pointed to Google Cloud as a new commit and the run goes on.
+               A missing cGAN field or member stops here
+  4. read      the 14 cGAN fields through those references: ONE HTTP range request per
+               message for its first part, which holds the East Africa rows (libaec)
   5. reduce    ensemble mean and sample standard deviation (ddof 1) over the 51 members on
                the native 0.1 deg grid, then onto the cGAN 384 x 352 grid (mean of the 4
                surrounding points). tp, cp and ssr become 6 h increments
@@ -25,6 +29,8 @@ What it does, in order (the "grib-index-kerchunk" method):
                prefix read exactly; values finite; members differ; tp/cp/ssr never decrease
   7. write     the NetCDF, with the ECMWF open-data acknowledgement (CC BY 4.0)
   8. upload    with --upload: create-only, so a file already there is never replaced
+
+Re-point an existing store by hand: python sewaa_ifs.py RUN --product 6h --repoint gcs|aws
 
 Exit status: 0 made (and uploaded, or already there), 10 skipped (already in the bucket),
 11 not published yet, 12 early attempt from AWS failed (throttled; try again later),
@@ -160,7 +166,8 @@ _INDEX, _LOCK = {}, threading.Lock()
 
 
 def index(date8, hh, step, stream, kind, source):
-    """{(param, level, member): (offset, length)} of one .index file, read once."""
+    """{(param, levtype, level, member): (offset, length)} of one .index file, read once.
+    level is the pressure level (pl) or soil level (sol), None at the surface (sfc)."""
     key = (date8, hh, step, stream, kind)
     with _LOCK:
         if key in _INDEX:
@@ -173,8 +180,9 @@ def index(date8, hh, step, stream, kind, source):
         d = json.loads(line)
         if d["_length"] == -1:
             continue
-        lev = int(d["levelist"]) if d.get("levtype") == "pl" else None
-        refs[(d["param"], lev, int(d.get("number", 0)))] = (int(d["_offset"]), int(d["_length"]))
+        lt = d.get("levtype", "sfc")
+        lev = int(d["levelist"]) if lt in ("pl", "sol") and "levelist" in d else None
+        refs[(d["param"], lt, lev, int(d.get("number", 0)))] = (int(d["_offset"]), int(d["_length"]))
     with _LOCK:
         _INDEX[key] = (path + ".grib2", refs)        # a duplicate key keeps the LAST line
     return _INDEX[key]
@@ -299,17 +307,20 @@ def read_box(refs, field, step, member, source):
         msg += get(path, source, (off + len(msg), off + len(msg) + more - 1))
 
 
-def read_box_from_store(repo, refs, field, step, member, steps, source):
+def read_box_from_store(store, field, step, member, source):
     """The same box, read as the WHOLE message THROUGH the virtual store (Icechunk fetches
-    the referenced bytes, gribberish decodes them). Used by the check."""
+    the referenced bytes from the bucket the store points at, gribberish decodes them)."""
     import zarr
+    repo, refs, loc, steps = store
     path, off, _ = refs[(field, step, member)]
     K = grib_header(get(path, source, (off, off + 4095)))        # grid of the message
     j0, i0, j1 = box_offsets(K, box_shape()[0])
-    arr = zarr.open_array(repo.readonly_session("main").store, path=field, mode="r")
+    apath, li = loc[field]
+    arr = zarr.open_array(repo.readonly_session("main").store, path=apath, mode="r")
+    idx = (steps.index(step), member) + (() if li is None else (li,))
     for k in range(6):                       # AWS throttles bursts (SlowDown): retry
         try:
-            full = np.asarray(arr[steps.index(step), member])
+            full = np.asarray(arr[idx])
             break
         except Exception:                                     # noqa: BLE001
             if k == 5:
@@ -319,76 +330,165 @@ def read_box_from_store(repo, refs, field, step, member, steps, source):
 
 
 # ── the virtual Icechunk store (local only) ─────────────────────────────────
+# ALL references of the run up to the product's last lead time (every parameter and level
+# in the .index files), on ONE of the two buckets; the store records which, and can be
+# re-pointed to the other (same objects, same bytes) as a new commit.
 GLOBAL_GRID = (1801, 3600)                    # ECMWF 0.1 deg: 90N..90S x 180W..179.9E
+MIRRORS = {"gcs": "gs://ecmwf-open-data/", "aws": "s3://ecmwf-forecasts/"}
+
+
+def run_steps(last):
+    """Every lead time ECMWF publishes up to `last` h: 3-hourly to 144 h, then 6-hourly."""
+    return [s for s in list(range(0, 145, 3)) + list(range(150, 361, 6)) if s <= last]
+
+
+def catalogue(date8, hh, last, source):
+    """Every reference of the run up to +last h, from the .index files:
+    (steps, {(levtype, param): {(step, member, level): (object path, offset, length)}})."""
+    steps = run_steps(last)
+    jobs = [(st, stream, kind) for st in steps for stream in ("enfo", "oper") for kind in ("sfc", "pl")]
+    with ThreadPoolExecutor(16) as ex:
+        out = list(ex.map(lambda j: (j, index(date8, hh, *j, source)), jobs))
+    cat = {}
+    for (st, stream, _), (path, idx) in out:
+        for (param, levtype, level, m), (off, length) in idx.items():
+            if (stream == "oper") != (m == 0):   # control from oper, members 1..50 from enfo
+                continue
+            cat.setdefault((levtype, param), {})[(st, m, level)] = (path, off, length)
+    return steps, cat
+
+
+def array_levels(r):
+    return sorted({lev for (_, _, lev) in r if lev is not None})
+
+
+def cgan_refs(steps, cat, product):
+    """The 14 cGAN fields' references for the product's lead times, all 51 members; any
+    missing one stops the run. Returns (refs[(field, step, member)], loc[field])."""
+    refs, loc = {}, {}
+    for f, (param, level, _) in FIELDS.items():
+        levtype = "sfc" if level is None else "pl"
+        r = cat.get((levtype, param), {})
+        for st in PRODUCTS[product]["steps"]:
+            for m in MEMBERS:
+                if (st, m, level) not in r:
+                    raise RuntimeError(f"{f} (+{st}h, member {m}) is not in the .index files")
+                refs[(f, st, m)] = r[(st, m, level)]
+        loc[f] = (f"{levtype}/{param}", None if level is None else array_levels(r).index(level))
+    return refs, loc
+
+
+def _containers():
+    import icechunk as ic
+    return {MIRRORS["aws"]: (ic.s3_store(region="eu-central-1", anonymous=True),
+                             ic.s3_anonymous_credentials()),
+            MIRRORS["gcs"]: (ic.gcs_store(), ic.GcsCredentials.Anonymous())}
+
+
+def open_store(where):
+    import icechunk as ic
+    auth = ic.containers_credentials({p: c for p, (_, c) in _containers().items()})
+    return ic.Repository.open(ic.local_filesystem_storage(where), authorize_virtual_chunk_access=auth)
+
+
+def set_refs(zstore, steps, cat, prefix):
+    """Write every reference of the catalogue, pointing at `prefix` (gs:// or s3://)."""
+    import icechunk as ic
+    sidx = {st: k for k, st in enumerate(steps)}
+    n = 0
+    for (levtype, param), r in cat.items():
+        lidx = {lev: i for i, lev in enumerate(array_levels(r))}
+        specs = [ic.VirtualChunkSpec(index=[sidx[st], m] + ([lidx[lev]] if lidx else []) + [0, 0],
+                                     location=prefix + path, offset=off, length=length)
+                 for (st, m, lev), (path, off, length) in r.items()]
+        rejected = zstore.set_virtual_refs(f"{levtype}/{param}", specs)
+        if rejected:
+            raise RuntimeError(f"{levtype}/{param}: {len(rejected)} references rejected")
+        n += len(specs)
+    return n
+
+
+def store_dir(vd_dir, date8, hh, product):
+    return os.path.join(vd_dir, f"{date8}{hh}-{product}")
 
 
 def build_virtual_store(date8, hh, product, source, vd_dir):
-    """Build the run's virtual Icechunk store on local disk and return its references.
+    """Build the run's virtual Icechunk store on local disk (never published).
 
-    One array per cGAN field, (step, member, latitude, longitude), one chunk per GRIB2
-    message; each chunk is a REFERENCE (object, byte offset, length) into ECMWF's file,
-    taken from the .index files. No data is copied. The store is kept in vd_dir (never
-    published); the steps after this read the data through these references, and the
-    check reads messages through the store itself. A missing field or member stops the
-    run here, before anything is downloaded.
-    Returns (repo, refs) with refs[(field, step, member)] = (object path, offset, length).
+    Groups sfc/, pl/ and sol/, one array per parameter, (step, member[, level], lat, lon),
+    one chunk per GRIB2 message; each chunk is a REFERENCE (object, byte offset, length)
+    into ECMWF's file, from the .index files, for every parameter and level and every lead
+    time up to the product's last. No data is copied. The references point at the bucket
+    the data are read from (attribute `references_on`): gs://ecmwf-open-data, or
+    s3://ecmwf-forecasts for an early attempt. A missing cGAN field stops the run here.
+    Returns the store as (repo, refs, loc, steps) for the reads and the check.
     """
     import shutil
 
     import icechunk as ic
     import zarr
     from gribberish.zarr.codec import GribberishCodec
-    steps = PRODUCTS[product]["steps"]
-    where = os.path.join(vd_dir, f"{date8}{hh}-{product}")
-    jobs = [(st, stream, kind) for st in steps for stream in ("enfo", "oper") for kind in ("sfc", "pl")]
-    with ThreadPoolExecutor(16) as ex:
-        list(ex.map(lambda j: index(date8, hh, *j, source), jobs))
-    refs = {}
-    for f, (param, level, _) in FIELDS.items():
-        for st in steps:
-            for m in MEMBERS:
-                path, idx = index(date8, hh, st, "oper" if m == 0 else "enfo",
-                                  "sfc" if level is None else "pl", source)
-                if (param, level, m) not in idx:
-                    raise RuntimeError(f"{f} member {m} +{st}h is not in {path[:-6]}.index")
-                refs[(f, st, m)] = (path,) + idx[(param, level, m)]
-    # the references point at the mirror the data come from: GCS, or AWS (early attempt)
-    prefix = "gs://ecmwf-open-data/" if source == "gcs" else "s3://ecmwf-forecasts/"
-    conts = {"s3://ecmwf-forecasts/": (ic.s3_store(region="eu-central-1", anonymous=True),
-                                       ic.s3_anonymous_credentials()),
-             "gs://ecmwf-open-data/": (ic.gcs_store(), ic.GcsCredentials.Anonymous())}
-    cfg = ic.RepositoryConfig.default()
-    for p, (st, _) in conts.items():
-        cfg.set_virtual_chunk_container(ic.VirtualChunkContainer(p, st))
-    auth = ic.containers_credentials({p: c for p, (_, c) in conts.items()})
+    last = PRODUCTS[product]["steps"][-1]
+    prefix = MIRRORS["gcs" if source == "gcs" else "aws"]
+    steps, cat = catalogue(date8, hh, last, source)
+    refs, loc = cgan_refs(steps, cat, product)
+    where = store_dir(vd_dir, date8, hh, product)
     shutil.rmtree(where, ignore_errors=True)  # rebuilt on every attempt
     os.makedirs(vd_dir, exist_ok=True)
+    cfg = ic.RepositoryConfig.default()
+    for p, (st, _) in _containers().items():  # BOTH buckets, so it can be re-pointed
+        cfg.set_virtual_chunk_container(ic.VirtualChunkContainer(p, st))
+    auth = ic.containers_credentials({p: c for p, (_, c) in _containers().items()})
     repo = ic.Repository.create(ic.local_filesystem_storage(where), cfg,
                                 authorize_virtual_chunk_access=auth)
     session = repo.writable_session("main")
     root = zarr.open_group(session.store, mode="w", zarr_format=3, attributes=dict(
-        title="ECMWF IFS ENS 0.1 deg, virtual store of the 14 cGAN fields (local, not published)",
-        run=f"{date8} {hh}z", product=PRODUCTS[product]["name"], references=prefix))
+        title="ECMWF IFS ENS 0.1 deg: virtual store of every field of the run (local, not published)",
+        run=f"{date8} {hh}z", product=PRODUCTS[product]["name"], lead_times_h=steps,
+        references_on=prefix, cgan_fields={f: v[0] for f, v in loc.items()}))
     for name, values in (("step", steps), ("number", MEMBERS)):
         a = root.create_array(name, shape=(len(values),), dtype="int32", dimension_names=[name])
         a[:] = np.asarray(values, "int32")
-    for f, (param, level, units) in FIELDS.items():
-        zarr.create_array(session.store, name=f, shape=(len(steps), len(MEMBERS)) + GLOBAL_GRID,
-                          chunks=(1, 1) + GLOBAL_GRID, dtype="float32", fill_value=float("nan"),
-                          serializer=GribberishCodec(var=f), compressors=None, filters=None,
-                          dimension_names=["step", "number", "latitude", "longitude"],
-                          attributes={"grib_param": param, "level_hPa": level, "units": units})
-        specs = [ic.VirtualChunkSpec(index=[k, m, 0, 0], location=prefix + refs[(f, st, m)][0],
-                                     offset=refs[(f, st, m)][1], length=refs[(f, st, m)][2])
-                 for k, st in enumerate(steps) for m in MEMBERS]
-        rejected = session.store.set_virtual_refs(f, specs)
-        if rejected:
-            raise RuntimeError(f"{f}: {len(rejected)} references rejected by the store")
-    session.commit(f"{date8} {hh}z {product}: {len(refs)} references from the .index files")
-    print(f"VIRTUAL  {where}\n         local virtual Icechunk store, NOT published: {len(refs)} "
-          f"references ({len(FIELDS)} fields x {len(steps)} lead times x {len(MEMBERS)} members) "
-          f"on {prefix}; the steps below read the data through these references", flush=True)
-    return repo, refs
+    for (levtype, param), r in sorted(cat.items()):
+        levels = array_levels(r)
+        lev = (len(levels),) if levels else ()
+        root.require_group(levtype).create_array(
+            param, shape=(len(steps), len(MEMBERS)) + lev + GLOBAL_GRID,
+            chunks=(1, 1) + (1,) * len(lev) + GLOBAL_GRID, dtype="float32",
+            fill_value=float("nan"), serializer=GribberishCodec(var=param), compressors=None,
+            filters=None, dimension_names=["step", "number"] + ["level"] * len(lev)
+            + ["latitude", "longitude"], attributes={"levtype": levtype, "levels": levels})
+    n = set_refs(session.store, steps, cat, prefix)
+    session.commit(f"{date8} {hh}z {product}: {n} references on {prefix}")
+    print(f"VIRTUAL  {where}\n         local virtual Icechunk store, NOT published: {n:,} references "
+          f"({len(cat)} parameters, {len(steps)} lead times 0..{last} h, {len(MEMBERS)} members) "
+          f"on {prefix}; the steps below read the data through it", flush=True)
+    return repo, refs, loc, steps
+
+
+def repoint_store(date8, hh, product, to, vd_dir):
+    """Point every reference of an existing local store at the other bucket ("gcs" or "aws")
+    as a new commit: the same objects, byte-identical on both, so only the bucket in each
+    reference changes. The .index files are read again: from GCS when moving to GCS; when
+    moving to AWS, from AWS first and from GCS if AWS throttles. Returns the store as
+    build_virtual_store does."""
+    import zarr
+    where = store_dir(vd_dir, date8, hh, product)
+    repo = open_store(where)
+    steps, cat = catalogue(date8, hh, PRODUCTS[product]["steps"][-1], "gcs" if to == "gcs" else "auto")
+    session = repo.writable_session("main")
+    root = zarr.open_group(session.store, mode="r+")
+    old, new = root.attrs.get("references_on"), MIRRORS[to]
+    have = {(lt, p) for lt in ("sfc", "pl", "sol") if lt in root for p in root[lt].array_keys()}
+    if set(cat) - have:
+        raise RuntimeError(f"{new} has parameters the store lacks ({sorted(set(cat) - have)[:3]}); "
+                           f"rebuild the store instead")
+    n = set_refs(session.store, steps, cat, new)
+    root.attrs.update(references_on=new)
+    session.commit(f"references moved from {old} to {new}: {n}")
+    refs, loc = cgan_refs(steps, cat, product)
+    print(f"REPOINT  {where}: {n:,} references moved from {old} to {new} (new commit)", flush=True)
+    return repo, refs, loc, steps
 
 
 def box_shape():
@@ -420,9 +520,9 @@ def to_cgan(x):
 
 
 # ── one product ─────────────────────────────────────────────────────────────
-def make(date8, hh, product, source, outdir, vd_dir, threads=THREADS, samples=8):
-    """Build the virtual store, then read, reduce, check and write one product.
-    Returns the file name."""
+def make(date8, hh, product, source, outdir, store, threads=THREADS, samples=8):
+    """Read (through the virtual store's references), reduce, check and write one product.
+    `store` is what build_virtual_store / repoint_store return. Returns the file name."""
     import netCDF4 as nc
     P = PRODUCTS[product]
     steps = P["steps"]
@@ -435,10 +535,11 @@ def make(date8, hh, product, source, outdir, vd_dir, threads=THREADS, samples=8)
     folder = os.path.join(outdir, P["folder"])
     os.makedirs(folder, exist_ok=True)
     out = os.path.join(folder, f"IFS_{date8}_{hh}Z.nc")
-    repo, refs = build_virtual_store(date8, hh, product, source, vd_dir)
+    refs = store[1]
     r = nc.Dataset(out + ".part", "w", format="NETCDF4")
     try:
         write_header(r, P, steps, h1900, str(init))
+        r.virtual_store_references = MIRRORS["gcs" if source == "gcs" else "aws"]
         jobs = [(f, s) for f in FIELDS for s in steps]
         ahead, done, prev, problems = deque(), 0, {}, []
         trend = {f: [] for f in FIELDS}
@@ -492,7 +593,7 @@ def make(date8, hh, product, source, outdir, vd_dir, threads=THREADS, samples=8)
             # 1e-3: at night GRIB packing noise of one quantum lowers the mean a little
             if np.any(np.diff(t) < -1e-3 * max(1.0, abs(t[-1]))):
                 problems.append(f"{f} decreases with lead time")
-        problems += exact_check(repo, refs, date8, hh, steps, source, samples)
+        problems += exact_check(store, date8, hh, steps, source, samples)
         if problems:
             raise RuntimeError("checks failed: " + "; ".join(problems))
         r.close()
@@ -505,15 +606,15 @@ def make(date8, hh, product, source, outdir, vd_dir, threads=THREADS, samples=8)
     return out
 
 
-def exact_check(repo, refs, date8, hh, steps, source, n):
+def exact_check(store, date8, hh, steps, source, n):
     """n random messages: the prefix read must equal the whole message read through the
     virtual store, bit for bit."""
     rng = random.Random(int(date8 + hh))
     bad = []
     for _ in range(n):
         f, s, m = rng.choice(list(FIELDS)), rng.choice(steps), rng.choice(MEMBERS)
-        a = read_box(refs, f, s, m, source)
-        b = read_box_from_store(repo, refs, f, s, m, steps, source)
+        a = read_box(store[1], f, s, m, source)
+        b = read_box_from_store(store, f, s, m, source)
         same = np.array_equal(a, b, equal_nan=True)
         print(f"  check {f:5s} +{s:3d}h m{m:<2d} {'equal' if same else 'DIFFERENT'}")
         if not same:
@@ -640,6 +741,9 @@ def main():
     ap.add_argument("--vd-dir", default=os.path.join(HERE, "virtual-store"),
                     help="where the local virtual Icechunk store of each run is kept "
                          "(default: virtual-store/ next to this script; never published)")
+    ap.add_argument("--repoint", choices=list(MIRRORS),
+                    help="only re-point the run's existing virtual store to this bucket "
+                         "(gcs = gs://ecmwf-open-data, aws = s3://ecmwf-forecasts), then stop")
     ap.add_argument("--threads", type=int, default=THREADS)
     a = ap.parse_args()
     if len(a.run) != 10 or a.run[8:] not in ("00", "06", "12", "18"):
@@ -648,6 +752,9 @@ def main():
     if a.product == "24h" and hh not in ("00", "12"):
         sys.exit("the 24h file needs +174 h: only 00z and 12z runs go that far")
     tag = f"{date8} {hh}z {a.product}"
+    if a.repoint:
+        repoint_store(date8, hh, a.product, a.repoint, a.vd_dir)
+        return 0
 
     if a.upload and bucket().get_blob(object_name(a.product, date8, hh)) is not None:
         print(f"SKIP     {tag}: already in gs://{BUCKET}")
@@ -663,14 +770,28 @@ def main():
         return 11
     print(f"MAKE     {tag}: from {'Google Cloud' if source == 'gcs' else 'AWS (early attempt)'}")
     try:
-        path = make(date8, hh, a.product, source, a.outdir, a.vd_dir, a.threads)
+        store = build_virtual_store(date8, hh, a.product, source, a.vd_dir)
+        path = make(date8, hh, a.product, source, a.outdir, store, a.threads)
     except Exception as e:                                    # noqa: BLE001
-        if source == "auto" and a.source == "auto":
+        if not (source == "auto" and a.source == "auto"):
+            print(f"FAILED   {tag}: {type(e).__name__}: {e}")
+            return 1
+        # the early attempt from AWS failed (throttling): if GCS has the data by now,
+        # point the virtual store at gs://ecmwf-open-data and go on from there
+        if not published(date8, hh, last, GCS):
             print(f"LATER    {tag}: early attempt from AWS failed ({str(e)[:120]}); "
                   f"next time from Google Cloud")
             return 12
-        print(f"FAILED   {tag}: {type(e).__name__}: {e}")
-        return 1
+        print(f"SWITCH   {tag}: AWS failed ({str(e)[:100]}); Google Cloud has the data now")
+        try:
+            if os.path.exists(os.path.join(store_dir(a.vd_dir, date8, hh, a.product), "repo")):
+                store = repoint_store(date8, hh, a.product, "gcs", a.vd_dir)
+            else:
+                store = build_virtual_store(date8, hh, a.product, "gcs", a.vd_dir)
+            path = make(date8, hh, a.product, "gcs", a.outdir, store, a.threads)
+        except Exception as e2:                               # noqa: BLE001
+            print(f"FAILED   {tag}: {type(e2).__name__}: {e2}")
+            return 1
     if a.upload:
         upload(path, a.product, date8, hh)
     return 0

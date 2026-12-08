@@ -40,6 +40,17 @@ These 9 runs were made by the first version, which read the byte ranges straight
 | 20261130 12z | 6h | 91 s | 1.36 GB | 156 KB | 8/8 equal | 32/32 variables identical |
 | 20261207 00z | 24h | 439 s | 1.88 GB | 472 KB, 21,420 references | 8/8 equal | 32/32 variables identical |
 
+**Third version: the store holds every reference, and can be re-pointed between buckets.** Every parameter and level in the `.index` files (surface, 14 pressure levels, 4 soil levels) goes into the store, for every lead time up to the product's last. The store records the bucket its references point at (`references_on`), and can be re-pointed to the other bucket as a new commit, automatically when AWS throttles or by hand with `--repoint`.
+
+| Test | Result |
+|---|---|
+| 20261207 06z 6h from Google | store: 171,782 references, 58 parameters, 19 lead times, 3.3 MB; 8/8 checks through the store; 87 s; 32/32 variables identical |
+| 20261207 00z 24h from Google | store: 488,217 references, 61 parameters, 54 lead times, 9.7 MB; 8/8 checks; 431 s; peak 2.06 GB; 32/32 variables identical |
+| `--repoint aws`, then `--repoint gcs`, on the 6h store | all 171,782 references moved each time, one commit each. Pointed at AWS, a read through the store failed with `SlowDown: Please reduce your request rate`, as AWS was throttling (2026-12-08 ~08:45 UTC). Pointed back at Google, the same read worked and gave the same value |
+| Automatic switch (Google simulated as not yet published at the start; the AWS attempt made to fail) | `MAKE … AWS (early attempt)` → store built on `s3://` → `SWITCH` → `REPOINT` 171,782 references to `gs://` → file made: 32/32 variables identical, `virtual_store_references = gs://ecmwf-open-data/` in the file, and the store's history shows both commits |
+
+The store now keeps the soil levels of `sot` and `vsw` (4 each), which the parent folder's step1 collapsed to one. That's why it has 5,814 more references than step1's store for the same 6h run.
+
 That covers the 6h file at all four run times (00, 06, 12, 18z) and three 24h files. Every run also passed the script's own checks:
 - 8 random messages read whole (gribberish) equal the prefix read exactly;
 - all values finite;
@@ -52,13 +63,13 @@ Only the global attributes differ, on purpose: `workflow`, `read_method`, `histo
 
 | | Full pipeline (parent folder) | Compact |
 |---|---|---|
-| Files the hourly run uses | 17 (scripts and the modules they import), ~4,000 lines | 2, ~750 lines |
+| Files the hourly run uses | 17 (scripts and the modules they import), ~4,000 lines | 2, ~870 lines |
 | Python packages | icechunk, zarr, xarray, pandas, pyarrow, frisky, gribberish, imagecodecs, netCDF4, boto3, google-cloud-storage | numpy, netCDF4, imagecodecs, gribberish, icechunk, zarr, google-cloud-storage |
 | Installed environment | 538 MB | 272 MB |
 | 6h file | ~120 s | ~110 s |
 | 24h file | ~400–600 s | ~550 s |
-| Peak memory, 24h file | 4.5–5.4 GB | 1.88 GB (measured, clean environment, 439 s) |
-| Disk while running, 24h file | 2.8 GB (a virtual and a realized Icechunk store) | the NetCDF (~270 MB) + the virtual store (~0.5 MB, kept) |
+| Peak memory, 24h file | 4.5–5.4 GB | 2.06 GB (third version; 1.88 GB with the 14-field store) |
+| Disk while running, 24h file | 2.8 GB (a virtual and a realized Icechunk store) | the NetCDF (~270 MB) + the virtual store (9.7 MB, kept) |
 
 ## Other paths tested
 

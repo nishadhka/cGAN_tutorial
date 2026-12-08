@@ -10,13 +10,14 @@ Two scripts make the input files that ICPAC's operational cGAN rainfall forecast
 | `systemd/` | the hourly timer, for a Linux machine |
 | `tools/compare_nc.py` | compares two files variable by variable (to test a change) |
 
-No cluster, no Dask and no database: one Python process, under 2 GB of memory (1.88 GB measured for the 24h file), a few hundred MB of disk.
+No cluster, no Dask and no database: one Python process, about 2 GB of memory (2.06 GB measured for the 24h file), a few hundred MB of disk.
 
 > **⚠ A virtual Icechunk store is created on your disk for every file made.**
 > Before downloading anything, `sewaa_ifs.py` builds a *virtual* Icechunk store of the run in `virtual-store/<run>-<product>/`, next to the script (change it with `--vd-dir`).
-> - **What's in it:** for each of the 14 fields, each lead time and each of the 51 members, a *reference* (which ECMWF file, at which byte, how long) to the GRIB2 message, taken from ECMWF's `.index` files. It holds no weather data, about 150 KB (6h) to 500 KB (24h).
-> - **How it's used:** all the next steps work from it. The download reads each message through its reference, and the final check reads 8 messages whole *through the store* and compares them with the download.
-> - **If it can't be built** (a field or member missing from ECMWF's index), the run stops there with an error, before anything is downloaded.
+> - **What's in it:** a *reference* (which ECMWF file, at which byte, how long) to **every** GRIB2 message of the run, up to the product's last lead time: all 58 parameters (surface, 14 pressure levels, 4 soil levels), all 51 members, every lead time. That's about 172,000 references and 3.3 MB on disk for 6h, and 488,000 references and 9.7 MB for 24h. The references come from ECMWF's `.index` files, and the store holds no weather data.
+> - **Which bucket it points at:** recorded in the store as `references_on`. Normally that's Google Cloud (`gs://ecmwf-open-data`); for an early attempt before Google has the run, it's AWS (`s3://ecmwf-forecasts`). Both buckets hold the same files, so the store can be **re-pointed**. If AWS throttles during a run and Google has the data by then, the script moves every reference to Google as a new commit (`SWITCH`, `REPOINT`) and carries on. By hand: `--repoint gcs` or `--repoint aws`.
+> - **How it's used:** all the next steps work from it. The download reads each of the 14 cGAN fields through its reference, and the final check reads 8 messages whole *through the store* and compares them with the download.
+> - **If it can't be built** (a cGAN field or member missing from ECMWF's index), the run stops there with an error, before anything is downloaded.
 > - **It stays on your machine:** nothing is published. The hourly script deletes stores older than `KEEP_DAYS` (30 days). You can delete the folder at any time; it's rebuilt on the next run.
 > - **You can open it** to inspect it, as shown in §5.
 
@@ -49,6 +50,7 @@ The output tells you what happened:
 | Line | Meaning | Exit status |
 |---|---|---|
 | `MAKE … from Google Cloud`, `VIRTUAL …` (the local store), then `wrote …` | made | 0 |
+| `SWITCH …`, `REPOINT …`, then `wrote …` | AWS throttled; the store was re-pointed to Google Cloud and the file made from there | 0 |
 | `SKIP … already in gs://cgan-cloud-run` | (with `--upload`) SEWAA has the file already | 10 |
 | `WAIT … not published yet` | ECMWF has not released the last lead time yet; try later | 11 |
 | `LATER … early attempt from AWS failed` | AWS was busy; it will use Google Cloud next time | 12 |
@@ -101,9 +103,9 @@ Without systemd, a crontab line does the same: `15 * * * * cd /path/compact && P
 
 This is the "grib-index-kerchunk" idea.
 
-1. **It builds the virtual Icechunk store** (local, see the caution at the top). It reads the small `.index` files ECMWF publishes next to each GRIB2 file, and writes one reference per message into `virtual-store/<run>-<product>/`: 14 fields × the lead times × 51 members (3,570 references for 6h, 21,420 for 24h).
+1. **It builds the virtual Icechunk store** (local, see the caution at the top). It reads the small `.index` files ECMWF publishes next to each GRIB2 file, and writes one reference per message into `virtual-store/<run>-<product>/`. That's every parameter and level of the run, for every lead time up to the product's last: about 172,000 references for 6h, all pointing at one bucket.
 
-Then, for each of those messages, through its reference in the store:
+Then, for each message of the 14 cGAN fields, through its reference in the store:
 
 2. **It downloads only the start of the message.** One HTTP range request fetches the first part, which holds the rows from 90°N down to 15°S. About 60 % of the message, instead of whole files of several GB.
 3. **It decodes it** with libaec and cuts out the East Africa box (15°S–25°N, 19–55°E).
@@ -125,11 +127,13 @@ Before writing, it checks:
 import icechunk, zarr
 repo = icechunk.Repository.open(icechunk.local_filesystem_storage("virtual-store/2026120800-6h"))
 g = zarr.open_group(repo.readonly_session("main").store, mode="r")
-print(g.attrs.asdict(), list(g.array_keys()))    # run, product, the 14 fields + step, number
-print(g["tp"].shape)                              # (lead times, 51 members, 1801, 3600)
+print(g.attrs["references_on"])                  # the bucket the references point at
+print(list(g["sfc"].array_keys())[:5], list(g["pl"].array_keys()))   # parameters by level type
+print(g["pl/u"].shape, g["pl/u"].attrs["levels"])  # (lead times, 51, 14 levels, 1801, 3600), hPa
+print([c.message for c in repo.ancestry(branch="main")])   # history, including any re-pointing
 ```
 
-Reading a value, such as `g["t2m"][0, 0]`, downloads that whole message from ECMWF through its reference. To do that, open the repository with the anonymous credentials used in `build_virtual_store()`.
+Reading a value, such as `g["sfc/2t"][0, 0]`, downloads that whole message from ECMWF through its reference. To do that, open the repository with the anonymous credentials used in `build_virtual_store()`.
 
 The 14 fields:
 
