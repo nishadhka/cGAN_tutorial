@@ -1,0 +1,59 @@
+# Validation of the compact version (2026-12-08)
+
+`sewaa_ifs.py` re-implements, in one file and without any Icechunk store, what the full pipeline in the parent folder does:
+- `daily_sewaa.sh` → `run_local.sh`;
+- step1, the virtual store;
+- step4, the realized store, with `cgan_dag.py`;
+- step5, the checks;
+- step6, the SEWAA NetCDF.
+
+The reading, decoding and arithmetic are the same code in the same order:
+- the prefix read and libaec decode;
+- float64 before any arithmetic;
+- mean and sample SD (`ddof=1`) over the 51 members on the native 0.1° window;
+- the 4-point mean onto 384 × 352;
+- 6 h increments for tp, cp and ssr.
+
+So the files should be identical, not just close.
+
+## Files compared
+
+Each run was made with `sewaa_ifs.py` (Google Cloud as the source) and compared with the file the full pipeline had made for the same run (`/srv/state/ifs0p1/nc9`), using `tools/compare_nc.py`. That compares all 28 data variables and the 4 coordinates, bit for bit.
+
+| Run | Product | Time to make | Result |
+|---|---|---|---|
+| 20261201 00z | 6h | 109 s | 32/32 variables identical |
+| 20261203 06z | 6h | 112 s | 32/32 variables identical |
+| 20261130 12z | 6h | 110 s | 32/32 variables identical |
+| 20261204 18z | 6h | 109 s | 32/32 variables identical |
+| 20261205 06z | 6h | 109 s | 32/32 variables identical |
+| 20261207 06z | 6h | 105 s | 32/32 variables identical |
+| 20261207 00z | 24h | 556 s | 32/32 variables identical |
+| 20261205 00z | 24h | 556 s | 32/32 variables identical |
+| 20261123 00z | 24h | 549 s | 32/32 variables identical |
+
+That covers the 6h file at all four run times (00, 06, 12, 18z) and three 24h files. Every run also passed the script's own checks:
+- 8 random messages read whole (gribberish) equal the prefix read exactly;
+- all values finite;
+- members differ;
+- tp, cp and ssr never decrease.
+
+Only the global attributes differ, on purpose: `workflow`, `read_method`, `history`, and the `method` text, which no longer mentions a virtual store. The old files also have `source_store`, `source_snapshot` and the two `virtual_store` attributes, which have no meaning without a store. SEWAA's inference reads only the variables and `cgan_product`.
+
+## Resources
+
+| | Full pipeline (parent folder) | Compact |
+|---|---|---|
+| Files the hourly run uses | 17 (scripts and the modules they import), ~4,000 lines | 2, ~650 lines |
+| Python packages | icechunk, zarr, xarray, pandas, pyarrow, frisky, gribberish, imagecodecs, netCDF4, boto3, google-cloud-storage | numpy, netCDF4, imagecodecs, gribberish, google-cloud-storage |
+| Installed environment | 538 MB | 216 MB |
+| 6h file | ~120 s | ~110 s |
+| 24h file | ~400–600 s | ~550 s |
+| Peak memory, 24h file | 4.5–5.4 GB | 1.85 GB (measured, clean environment, 534 s) |
+| Disk while running, 24h file | 2.8 GB (two Icechunk stores) | only the NetCDF (~270 MB) |
+
+## Other paths tested
+
+- **The driver, against the real bucket, read only.** `sewaa_hourly.sh 2026120700 2026121000` printed `SKIP` for both 20261207 00z files (already in `gs://cgan-cloud-run`) and `WAIT` for 20261210 00z (not published).
+- **The create-only upload, on a scratch path in `gs://sewaa-cgan-input-0p1-open-data`.** The first upload printed `UPLOADED` with the metadata `source=ecmwf-open-data-gik`. The second was refused (`PRESENT`), so an existing file is never replaced. The test object was deleted afterwards.
+- **A clean environment** built only from `requirements.txt` (Python 3.12, uv) imports everything and makes a 24h file identical to the full pipeline's.

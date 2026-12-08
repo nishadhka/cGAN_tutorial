@@ -1,0 +1,6 @@
+# Python 3.11 or newer. Install with:  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+numpy==2.5.1
+netCDF4==1.7.4               # writes the NetCDF
+imagecodecs==2026.10.10      # carries libaec, which decodes the GRIB2 (CCSDS) data
+gribberish==1.6.0            # decodes whole GRIB2 messages for the bit-exact check
+google-cloud-storage==3.4.1  # only for --upload

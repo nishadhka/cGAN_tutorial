@@ -1,0 +1,9 @@
+[Unit]
+Description=Every hour at :15 UTC: SEWAA cGAN IFS input files from the ECMWF open data
+
+[Timer]
+OnCalendar=*-*-* *:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
