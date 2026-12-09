@@ -1,5 +1,5 @@
 [Unit]
-Description=SEWAA cGAN IFS input files from the ECMWF open data (compact)
+Description=SEWAA cGAN IFS input files from the ECMWF open data (compact): make, upload create-only
 After=network-online.target
 Wants=network-online.target
 
@@ -10,7 +10,11 @@ User=ubuntu
 WorkingDirectory=/home/ubuntu/cGAN_tutorial/ifs-0p1-gik/compact
 Environment=PY=/home/ubuntu/cGAN_tutorial/ifs-0p1-gik/compact/.venv/bin/python
 Environment=OUTDIR=/srv/state/sewaa-ifs/nc
-# GOOGLE_APPLICATION_CREDENTIALS=<key file> and any other setting go in this file
+Environment=VD_DIR=/srv/state/sewaa-ifs/virtual-store
+Environment=REALIZED=/srv/state/sewaa-ifs/realized
+Environment=HOME=/home/ubuntu
+Environment=PATH=/home/ubuntu/.local/bin:/usr/local/bin:/usr/bin:/bin
+# GOOGLE_APPLICATION_CREDENTIALS=<key file>, ECMWF_BUCKET and the VD_* settings go in this file
 EnvironmentFile=-/srv/state/sewaa-ifs/sewaa-hourly.env
 ExecStart=/bin/bash -c 'exec /home/ubuntu/cGAN_tutorial/ifs-0p1-gik/compact/sewaa_hourly.sh >> /srv/state/sewaa-ifs/sewaa-hourly.log 2>&1'
 TimeoutStartSec=3h

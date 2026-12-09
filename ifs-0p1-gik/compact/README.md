@@ -1,6 +1,6 @@
 # SEWAA cGAN IFS input from the ECMWF open data: the compact version
 
-Two scripts make the input files that ICPAC's operational cGAN rainfall forecasts read, from the free **ECMWF open data** (IFS ensemble, 0.1°, 51 members), and put them in SEWAA's bucket whenever Oxford's file is missing. They follow the **grib-index-kerchunk** method: a virtual Icechunk store of references, then a realized store of the data needed, then the file.
+Two scripts make the input files that ICPAC's operational cGAN rainfall forecasts read, from the free **ECMWF open data** (IFS ensemble, 0.1°, 51 members), and upload every one of them to SEWAA's bucket, create-only, so a file already there (normally Oxford's) is never replaced. On the EWC VM `jupyterhub-gateway2` this is the hourly timer since 2026-12-09. They follow the **grib-index-kerchunk** method: a virtual Icechunk store of references, then a realized store of the data needed, then the file.
 
 | File | What it is |
 |---|---|
@@ -25,7 +25,11 @@ ECMWF .index files ──► VIRTUAL STORE (new each time) ──► REALIZED ST
 > - **Layout,** as grib-index-kerchunk lays it out: group `0p1/<HH>z`, a time axis, one array per parameter (surface, 14 pressure levels, 4 soil layers) × 51 members × the lead times up to the file's last.
 > - **Contents:** every chunk is a *reference* (which ECMWF file, at which byte, how long) to one GRIB2 message, from ECMWF's `.index` files. That's about 172,000 references for 6h and 488,000 for 24h. It holds **no weather data**, and it is **not published**.
 > - **Checks before anything is downloaded,** as the vendored grib-index-kerchunk code makes them: the coordinates are the expected axes; every parameter has its 50 perturbed members even; 9 messages of any parameter read through the store equal the same messages read directly.
-> - **One bucket:** all its references point at one bucket, chosen **before running** with the environment variable `ECMWF_BUCKET`: `gcs` (default, Google Cloud, `gs://ecmwf-open-data`) or `aws` (`s3://ecmwf-forecasts`). It is recorded in the store (`references_on`) and never mixed. A store is therefore always self-consistent, whoever opens it.
+> - **One bucket per store:** all its references point at one bucket, recorded in the store (`references_on`) and never mixed. The environment variable `ECMWF_BUCKET` chooses before running:
+>   - `auto` (default): AWS (`s3://ecmwf-forecasts`) as soon as it has the run. If AWS throttles and Google Cloud has the run, the script builds a **new** store on Google Cloud (`gs://ecmwf-open-data`) in the same call.
+>   - `aws` or `gcs`: only that bucket.
+>
+>   Either way, a store is always self-consistent, whoever opens it.
 >
 > **2. The realized store**, in `realized/<run>-<product>/`: the 14 cGAN fields × 51 members × the file's lead times over the East Africa box, read **through the virtual store's references**. It needs up to 2.5 GB of disk while a 24h file is made (0.4 GB for 6h).
 >
@@ -60,19 +64,23 @@ The output tells you what happened:
 | Line | Meaning | Exit status |
 |---|---|---|
 | `MAKE`, `VIRTUAL` (the new store), `check coordinates`, `check members`, 9 × `check read-back … equal`, `REALIZED`, 8 × `check … equal`, `wrote` | made | 0 |
-| `SKIP … already in gs://cgan-cloud-run` | (with `--upload`) SEWAA has the file already | 10 |
-| `WAIT … not yet on gs://ecmwf-open-data/` | ECMWF has not released the last lead time to that bucket yet; try later | 11 |
+| `SWITCH … AWS failed …; a new store on gs://ecmwf-open-data/`, then the same | AWS throttled; made from Google Cloud instead | 0 |
+| `UPLOADED …` / `PRESENT … not replaced` | (with `--upload`) uploaded / a file was already there (normally Oxford's) and is kept | 0 |
+| `DONE … made and uploaded before` | (with `--upload`) this file was already made and uploaded | 10 |
+| `WAIT … not yet on …` | ECMWF has not released the last lead time yet; try later | 11 |
+| `LATER … AWS failed …; Google Cloud does not have the run yet` | AWS throttled before Google Cloud has the run; try later | 12 |
 | `FAILED …` | an error; read the message (a failed check stops the run) | 1 |
 
 ECMWF releases a run's data about 9–10 hours after the run time, and the Google Cloud copy follows 35 minutes to 2 hours later. So the 00z 6h file can be made from about 10:30 UTC, and the 00z 24h file from about 12:00 UTC.
 
-To read from AWS instead of Google Cloud, set the bucket before running:
+To use one bucket only, set it before running:
 
 ```bash
-ECMWF_BUCKET=aws .venv/bin/python sewaa_ifs.py 2026120800 --product 6h
+ECMWF_BUCKET=gcs .venv/bin/python sewaa_ifs.py 2026120800 --product 6h   # only Google Cloud
+ECMWF_BUCKET=aws .venv/bin/python sewaa_ifs.py 2026120800 --product 6h   # only AWS
 ```
 
-AWS has each run about 40 minutes earlier, but it throttles requests (`SlowDown`) just when a new run comes out. That's why Google Cloud is the default.
+AWS has each run about 40 minutes earlier, but it throttles requests (`503`, `SlowDown`). From the EWC VM in December 2026, that happened even outside release hours. With `auto`, an AWS failure costs about 2–3 minutes before the switch to Google Cloud.
 
 ## 3. Put files in SEWAA's bucket
 
@@ -81,17 +89,17 @@ export GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account-key.json
 .venv/bin/python sewaa_ifs.py 2026120800 --product 6h --upload
 ```
 
-`--upload` first looks in `gs://cgan-cloud-run/forecasts/IFS_6h_forecast_data/` (`IFS_24h_forecast_data` for 24h):
-- **If the file is already there** (normally Oxford's), it does nothing.
-- **Otherwise** it makes the file and uploads it **create-only**: if a file appears in the meantime, ours is not written. Oxford's file is never replaced.
+`--upload` makes the file **without looking for Oxford's first**, then uploads it to `gs://cgan-cloud-run/forecasts/IFS_6h_forecast_data/` (`IFS_24h_forecast_data` for 24h) **create-only**:
+- **If no file is there yet,** ours is written: `UPLOADED`.
+- **If one is there** (normally Oxford's), it is kept and ours is not written: `PRESENT`. Oxford's file is never replaced.
 
-Our files carry the object metadata `source=ecmwf-open-data-gik`, so they can be told apart.
+The result is remembered next to the file (`IFS_<date>_<HH>Z.nc.upload`), so the same file is never made twice. If the upload itself fails, the next call uploads the file already made. Our files carry the object metadata `source=ecmwf-open-data-gik`, so they can be told apart.
 
 The key needs permission to read and create objects in the bucket ("Storage Object Viewer" and "Storage Object Creator"). On a Google Cloud machine with its own service account, you can leave `GOOGLE_APPLICATION_CREDENTIALS` unset. Another bucket or folder: set `SEWAA_BUCKET` and `SEWAA_BUCKET_PATH`.
 
 ## 4. Run it every hour
 
-`sewaa_hourly.sh` makes the files (§3) for the runs of the last 48 hours. It's safe to run as often as you like, because finished files are skipped. `ECMWF_BUCKET` in its environment chooses the bucket for all of them:
+`sewaa_hourly.sh` makes and uploads the files (§3) for the runs of the last 48 hours, each as soon as ECMWF has published what it needs. It's safe to run as often as you like, because files already made and uploaded are `DONE`. `ECMWF_BUCKET` in its environment chooses the source for all of them, `auto` by default:
 
 ```bash
 GOOGLE_APPLICATION_CREDENTIALS=/path/key.json PY=.venv/bin/python bash sewaa_hourly.sh
@@ -113,7 +121,8 @@ Without systemd, a crontab line does the same: `15 * * * * cd /path/compact && P
 **Checking it:**
 - `systemctl list-timers sewaa-hourly.timer` shows the next firing.
 - `tail -50 /srv/state/sewaa-ifs/sewaa-hourly.log` shows what each firing did.
-- Lines starting with `!!!!` are failures. Everything else (`SKIP`, `WAIT`) is normal.
+- Lines starting with `!!!!` are failures. Everything else (`DONE`, `WAIT`, `LATER`, `SWITCH`, `PRESENT`) is normal.
+- **On the EWC VM:** the service reads `/srv/state/sewaa-ifs/sewaa-hourly.env` (key file, `ECMWF_BUCKET=auto`, and `VD_PUBLISH=1`, which keeps the public source.coop store of the parent folder current) and writes to `/srv/state/sewaa-ifs/` (`nc/`, `sewaa-hourly.log`). The old `sewaa-daily.timer` is disabled; `sudo systemctl enable --now sewaa-daily.timer` (after `disable --now sewaa-hourly.timer`) brings it back.
 
 ## 5. How it works
 
@@ -142,7 +151,7 @@ The 14 fields:
 | Precipitation and energy | `tp` total precipitation · `cp` convective precipitation · `cape` convective available potential energy · `ssr` surface net solar radiation |
 | Dynamics and surface | `u700`, `v700` wind at 700 hPa · `sp` surface pressure · `t2m` 2 m temperature |
 
-**Where the data come from:** the bucket chosen by `ECMWF_BUCKET`, Google Cloud by default. Google Cloud's one-hour cache is bypassed, so a file ECMWF re-publishes is never read half old, half new.
+**Where the data come from:** chosen by `ECMWF_BUCKET`. The default, `auto`, is AWS first, then Google Cloud if AWS fails. Google Cloud's one-hour cache is bypassed, so a file ECMWF re-publishes is never read half old, half new.
 
 **Looking inside a virtual store** (made with `--keep-store`):
 

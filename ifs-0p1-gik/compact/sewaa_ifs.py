@@ -3,7 +3,7 @@
 
     python sewaa_ifs.py 2026120800 --product 6h              # make nc/cgan-ifs-6h-ens/IFS_20261208_00Z.nc
     python sewaa_ifs.py 2026120800 --product 24h --upload    # make it, then put it in SEWAA's bucket
-    ECMWF_BUCKET=aws python sewaa_ifs.py 2026120800 --product 6h   # read from AWS instead of Google
+    ECMWF_BUCKET=gcs python sewaa_ifs.py 2026120800 --product 6h   # only Google Cloud
 
 RUN is YYYYMMDDHH (HH = 00, 06, 12 or 18). The 6h file holds +30..54 h and can be made
 from every run; the 24h file holds +0..174 h and needs a 00z or 12z run.
@@ -16,8 +16,10 @@ The "grib-index-kerchunk" method, in two temporary stores and a file:
                   byte offset, length) into ECMWF's data, from the .index files: every parameter
                   and level, all 51 members, lead times up to the file's last. No weather data
                   are copied; it is NOT published; it is REMOVED after use (--keep-store keeps it).
-                  ALL references point at ONE bucket, chosen before running: ECMWF_BUCKET=gcs
-                  (default, gs://ecmwf-open-data) or aws (s3://ecmwf-forecasts).
+                  ALL references point at ONE bucket. ECMWF_BUCKET chooses, before running:
+                  auto (default) = AWS (s3://ecmwf-forecasts) as soon as it has the run; if AWS
+                  throttles and Google Cloud has the run, a NEW store on gs://ecmwf-open-data;
+                  aws or gcs = only that bucket.
                   Three checks, as the vendored grib-index-kerchunk code makes them: the
                   coordinates are the expected axes; every parameter has its 50 perturbed
                   members even; 9 messages of any parameter read through the store equal the
@@ -32,10 +34,13 @@ The "grib-index-kerchunk" method, in two temporary stores and a file:
                   members on the 0.1 deg grid, onto the cGAN 384 x 352 grid (mean of the 4
                   surrounding points), tp/cp/ssr as 6 h increments; with the ECMWF open-data
                   acknowledgement (CC BY 4.0)
-  UPLOAD          with --upload: skipped if SEWAA's bucket already has the file (Oxford's or
-                  ours); otherwise create-only, so a file already there is never replaced
+  UPLOAD          with --upload: create-only into SEWAA's bucket, so a file already there
+                  (normally Oxford's) is never replaced (PRESENT). No check for Oxford's file
+                  beforehand: every file is made. The result is remembered next to the file
+                  (<file>.upload), so the hourly script does not make it again.
 
-Exit status: 0 done, 10 skipped (already in the bucket), 11 not published yet, 1 error.
+Exit status: 0 done, 10 done before, 11 not published yet, 12 AWS failed and Google
+Cloud does not have the run yet (try later), 1 error.
 sewaa_hourly.sh runs this once an hour. Settings are the constants just below.
 Credentials for --upload: a service-account key file in GOOGLE_APPLICATION_CREDENTIALS,
 or the machine's own Google identity.
@@ -120,9 +125,13 @@ THREADS = 48                                  # HTTP range requests in flight
 HERE = os.path.dirname(os.path.abspath(__file__))
 VD_DIR = os.path.join(HERE, "virtual-store")    # a fresh virtual store per file, removed after
 REALIZED = os.path.join(HERE, "realized")
-# The bucket ALL references of a virtual store point at, chosen before running and never
-# changed inside a store: gcs (default) = gs://ecmwf-open-data, aws = s3://ecmwf-forecasts.
-ECMWF_BUCKET = os.environ.get("ECMWF_BUCKET", "gcs")
+# Where the data come from, chosen before running (environment variable ECMWF_BUCKET):
+#   auto (default)  AWS as soon as it has the run; if AWS throttles and Google Cloud has the
+#                   run, a new store on Google Cloud in the same call
+#   aws / gcs       only s3://ecmwf-forecasts / only gs://ecmwf-open-data
+# Every virtual store has ALL its references on ONE bucket, never mixed.
+ECMWF_BUCKET = os.environ.get("ECMWF_BUCKET", "auto")
+AWS_THREADS = 12                              # range requests in flight on AWS (it throttles)
 # icechunk warns that a store on local disk is not safe for CONCURRENT commits; here every
 # store is new, has its own directory and is written by one process
 os.environ.setdefault("ICECHUNK_LOG", "error")
@@ -826,11 +835,12 @@ def upload(path, product, date8, hh):
                                   if_generation_match=0)
     except PreconditionFailed:
         print(f"PRESENT  gs://{BUCKET}/{name} is already there (normally Oxford's); not replaced")
-        return
+        return "PRESENT"
     blob.reload()
     if blob.size != os.path.getsize(path):
-        sys.exit(f"size of gs://{BUCKET}/{name} is {blob.size}, local {os.path.getsize(path)}")
+        raise RuntimeError(f"size of gs://{BUCKET}/{name} is {blob.size}, local {os.path.getsize(path)}")
     print(f"UPLOADED gs://{BUCKET}/{name} ({blob.size} bytes)")
+    return "UPLOADED"
 
 
 # ── one product: virtual store -> realized store -> check -> NetCDF ─────────
@@ -865,16 +875,19 @@ def main():
     ap.add_argument("--product", choices=list(PRODUCTS), required=True)
     ap.add_argument("--outdir", default=os.path.join(HERE, "nc"))
     ap.add_argument("--upload", action="store_true",
-                    help=f"skip if gs://{BUCKET} has the file, else make it and upload create-only")
-    ap.add_argument("--bucket", choices=list(MIRRORS), default=ECMWF_BUCKET,
-                    help="where the virtual store's references point and the data are read from: "
-                         "gcs = gs://ecmwf-open-data (default), aws = s3://ecmwf-forecasts "
-                         "(also settable as the environment variable ECMWF_BUCKET)")
+                    help=f"upload the file to gs://{BUCKET} create-only (a file already there, "
+                         f"normally Oxford's, is never replaced), and remember it: a file made and "
+                         f"uploaded once is not made again")
+    ap.add_argument("--bucket", choices=["auto"] + list(MIRRORS), default=ECMWF_BUCKET,
+                    help="where the data come from: auto (default) = AWS, falling back to Google "
+                         "Cloud if AWS throttles; aws or gcs = only that one (also settable as the "
+                         "environment variable ECMWF_BUCKET)")
     ap.add_argument("--vd-dir", default=VD_DIR, help="where the temporary virtual store is made")
     ap.add_argument("--realized", default=REALIZED, help="where the temporary realized store is made")
     ap.add_argument("--keep-store", action="store_true",
                     help="keep the virtual and realized stores (to look inside them)")
-    ap.add_argument("--threads", type=int, default=THREADS)
+    ap.add_argument("--threads", type=int, default=THREADS,
+                    help=f"range requests in flight (default {THREADS}; at most {AWS_THREADS} on AWS)")
     a = ap.parse_args()
     if len(a.run) != 10 or a.run[8:] not in ("00", "06", "12", "18"):
         sys.exit("run must be YYYYMMDDHH with HH 00, 06, 12 or 18")
@@ -882,21 +895,48 @@ def main():
     if a.product == "24h" and hh not in ("00", "12"):
         sys.exit("the 24h file needs +174 h: only 00z and 12z runs go that far")
     tag = f"{date8} {hh}z {a.product}"
-    if a.upload and bucket().get_blob(object_name(a.product, date8, hh)) is not None:
-        print(f"SKIP     {tag}: already in gs://{BUCKET}")
+    nc_path = os.path.join(a.outdir, P["folder"], f"IFS_{date8}_{hh}Z.nc")
+    marker = nc_path + ".upload"              # the upload result, once there is one
+
+    if a.upload and os.path.exists(marker):
+        print(f"DONE     {tag}: made and uploaded before ({open(marker).read().strip()})")
         return 10
-    last = P["steps"][-1]
-    if not published(date8, hh, last, GCS if a.bucket == "gcs" else AWS):
-        print(f"WAIT     {tag}: +{last} h not yet on {MIRRORS[a.bucket]}")
-        return 11
-    print(f"MAKE     {tag}: from {MIRRORS[a.bucket]}")
-    try:
-        path = make(date8, hh, a.product, a.bucket, a)
-    except Exception as e:                                    # noqa: BLE001
-        print(f"FAILED   {tag}: {type(e).__name__}: {e}")
-        return 1
+    if a.upload and os.path.exists(nc_path):  # made, but the upload did not finish: upload only
+        path = nc_path
+    else:
+        last = P["steps"][-1]
+        tries = {"aws": ["aws"], "gcs": ["gcs"]}.get(a.bucket, ["aws", "gcs"])
+        ready = [b for b in tries if published(date8, hh, last, AWS if b == "aws" else GCS)]
+        if not ready:
+            print(f"WAIT     {tag}: +{last} h not yet on {' or '.join(MIRRORS[b] for b in tries)}")
+            return 11
+        path, b = None, ready[0]
+        while path is None:
+            print(f"MAKE     {tag}: from {MIRRORS[b]}", flush=True)
+            a2 = argparse.Namespace(**{**vars(a), "threads": min(a.threads, AWS_THREADS) if b == "aws" else a.threads})
+            try:
+                path = make(date8, hh, a.product, b, a2)
+            except Exception as e:                            # noqa: BLE001
+                why = f"{type(e).__name__}: {str(e)[:200]}"
+                if not (a.bucket == "auto" and b == "aws"):
+                    print(f"FAILED   {tag}: {MIRRORS[b]}: {why}")
+                    return 1
+                # AWS failed (throttling, as a rule): Google Cloud may have the run by now
+                if not published(date8, hh, last, GCS):
+                    print(f"LATER    {tag}: AWS failed ({why}); Google Cloud does not have the run "
+                          f"yet; next time")
+                    return 12
+                print(f"SWITCH   {tag}: AWS failed ({why}); a new store on {MIRRORS['gcs']}", flush=True)
+                b = "gcs"
     if a.upload:
-        upload(path, a.product, date8, hh)
+        try:
+            result = upload(path, a.product, date8, hh)
+        except Exception as e:                                # noqa: BLE001
+            print(f"FAILED   {tag}: upload: {type(e).__name__}: {e}  (retried next time)")
+            return 1
+        with open(marker, "w") as fh:
+            fh.write(f"{result} gs://{BUCKET}/{object_name(a.product, date8, hh)} "
+                     f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}\n")
     return 0
 
 

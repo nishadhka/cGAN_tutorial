@@ -288,4 +288,36 @@ It runs inside the firing's lock, because the local store is not safe for concur
 - `!!!! vd: mirror to source.coop failed (source-coop login expired?)`. If you see it, run `source-coop login` once, interactively, as `ubuntu`. The next firing mirrors everything not yet uploaded.
 - `VD_PUBLISH=0` in `/srv/state/ifs0p1/sewaa-daily.env` switches the whole thing off.
 
+## 12. Since 2026-12-09: the compact scripts run the hourly feed, without the Oxford check
+
+On 2026-12-09 at 07:45 UTC, the hourly timer on the EWC VM was switched from this folder's pipeline to the compact one:
+- `sewaa-daily.timer` (`daily_sewaa.sh`) was disabled;
+- `sewaa-hourly.timer` ([`compact/sewaa_hourly.sh`](compact/sewaa_hourly.sh) → [`compact/sewaa_ifs.py`](compact/sewaa_ifs.py)) was enabled, at :15 every hour.
+
+What changed for SEWAA:
+
+| | Until 2026-12-09 (`daily_sewaa.sh`) | Since (`compact/`) |
+|---|---|---|
+| Oxford's file | looked for first; if present, nothing was made (`already in gs://cgan-cloud-run; skipped`) | **not looked for**: every file is made as soon as ECMWF has published what it needs, and uploaded create-only |
+| Upload | create-only into `gs://cgan-cloud-run/forecasts/IFS_{6,24}h_forecast_data/`; Oxford's never replaced | the same (`UPLOADED`, or `PRESENT` when Oxford's is there and is kept); the result is remembered per file (`<file>.upload`) so nothing is made twice |
+| Source | Google Cloud first, AWS as an early attempt | `ECMWF_BUCKET=auto`: AWS first; if AWS throttles and Google Cloud has the run, a new store on Google Cloud in the same call |
+| Stores | a throwaway early virtual store and a realized store per file | a new virtual store per file (every parameter and level, grib-index-kerchunk layout, three checks) and a realized store, both removed after |
+| Files | identical: checked on 2026-12-07 for all five files of the day (`compact/VALIDATION.md`) | |
+| Public store on source.coop | `vd_append_publish.sh` at the end of every firing | the same script, called by the new driver (`VD_PUBLISH=1`) |
+
+**Settings:** `/srv/state/sewaa-ifs/sewaa-hourly.env`. **Output and log:** `/srv/state/sewaa-ifs/nc/`, `/srv/state/sewaa-ifs/sewaa-hourly.log`.
+
+**Going back:**
+```bash
+sudo systemctl disable --now sewaa-hourly.timer && sudo systemctl enable --now sewaa-daily.timer
+```
+
+**Test before the switch,** on 20261208 12z 6h against the real bucket, at 07:38 UTC on 2026-12-09:
+1. AWS refused the `.index` reads (`503`), so the script switched to a new store on Google Cloud.
+2. All checks passed, and the file was made.
+3. The upload got `PRESENT`: Oxford's file (created 12-08 21:31) was untouched.
+4. A second call printed `DONE`.
+
+AWS refused this VM even outside release hours, so with `auto` each file pays about 2–3 minutes for the AWS attempt before the switch.
+
 (The links work once `main` is pushed to icpac-igad/cGAN_tutorial.)
